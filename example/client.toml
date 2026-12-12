@@ -1,6 +1,9 @@
 server = "myserver.local:5258"
-# Optional unique label for the server's client-order. Pick one per machine.
+# Optional stable name for the server's client-order (TLS only).
 # client-id = "win-desktop"
+# TLS certificate of the server. Remove to disable TLS, the server must then
+# have TLS disabled too. Without TLS, all traffic including every keystroke is
+# sent unencrypted, so only do this on a network you trust.
 certificate = "/etc/rkvm/certificate.pem"
 
 # This is to prevent malicious clients from connecting to the server.
@@ -8,3 +11,25 @@ certificate = "/etc/rkvm/certificate.pem"
 #
 # Change this to your own value before deploying rkvm.
 password = "123456789"
+
+# Where received input goes. By default, virtual input devices are created on
+# this machine using uinput on Linux or the native Windows/macOS backend.
+#
+# With mode = "usb", no local devices are created at all. Instead, this machine
+# acts as a USB keyboard and mouse (using the libcomposite kernel module) for
+# whatever host its USB device port is plugged into. This requires hardware
+# with a USB device (OTG) controller, such as a Raspberry Pi.
+# [output]
+# mode = "uinput"
+
+# [output]
+# mode = "usb"
+# The USB device controller to use, see /sys/class/udc. Defaults to the first one found.
+# udc = "fe980000.usb"
+# How the gadget identifies itself to the host. By default, the IDs are the
+# generic Linux composite gadget ones and the strings mention rkvm.
+# vendor-id = 0x1d6b
+# product-id = 0x0104
+# manufacturer = "rkvm"
+# product = "rkvm virtual input"
+# serial-number = "0123456789"

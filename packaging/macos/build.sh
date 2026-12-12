@@ -27,7 +27,7 @@ codesign --verify --strict "$app"
 # Keep the login-window executable at a fixed, administrator-owned path.
 pkgbuild --analyze --root "$root" "$stage/components.plist"
 plutil -replace 0.BundleIsRelocatable -bool NO "$stage/components.plist"
-pkgbuild --identifier com.github.zhendongjia.rkvm.pkg --version 0.6.1 \
+pkgbuild --identifier com.github.zhendongjia.rkvm.pkg --version 0.7.1 \
     --root "$root" --ownership recommended --component-plist "$stage/components.plist" \
     "$bundle/rkvm.pkg"
 pkgutil --payload-files "$bundle/rkvm.pkg" > "$stage/files"

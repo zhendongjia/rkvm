@@ -1,5 +1,5 @@
 //! Keep a partially decoded network frame alive while servicing input timers.
-use rkvm_net::message::Message;
+use rkvm_net::version::Version;
 use rkvm_net::Update;
 use std::future;
 use std::io::{self, ErrorKind};
@@ -8,8 +8,12 @@ use tokio::io::AsyncRead;
 use tokio::time::{self, Interval};
 
 pub(crate) trait Repeater {
-    fn deadline(&self) -> Option<Instant>;
-    fn repeat(&mut self, now: Instant) -> io::Result<()>;
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
+    fn repeat(&mut self, _now: Instant) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -28,11 +32,12 @@ impl ReceiveError {
 }
 
 pub(crate) async fn receive<R: AsyncRead + Send + Unpin, T: Repeater>(
+    protocol: Version,
     stream: &mut R,
     watchdog: &mut Interval,
     repeater: &mut T,
 ) -> Result<Update, ReceiveError> {
-    let message = Update::decode(stream);
+    let message = protocol.read_update(stream);
     tokio::pin!(message);
     let mut prefer_message = false;
 
@@ -74,6 +79,7 @@ pub(crate) async fn receive<R: AsyncRead + Send + Unpin, T: Repeater>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rkvm_net::message::Message;
     use std::time::Duration;
     use tokio::io::{self as tokio_io, AsyncWriteExt};
 
@@ -121,37 +127,39 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn fragmented_prefix_and_body_survive_multiple_repeat_ticks() {
-        let mut frame = Vec::new();
-        Update::DestroyDevice { id: 300 }
-            .encode(&mut frame)
-            .await
-            .unwrap();
-        let (mut sender, mut receiver) = tokio_io::duplex(64);
-        let send = tokio::spawn(async move {
-            // A timer fires with one prefix byte read, then with a complete
-            // prefix, then with a partial body. Also verify the following frame.
-            for byte in frame {
-                sender.write_all(&[byte]).await.unwrap();
-                time::sleep(Duration::from_millis(12)).await;
-            }
-            Update::Ping.encode(&mut sender).await.unwrap();
-        });
-        let mut repeater = FakeRepeater::new();
-        let mut watchdog = watchdog();
-        assert!(matches!(
-            receive(&mut receiver, &mut watchdog, &mut repeater)
-                .await
-                .unwrap(),
+        for protocol in [Version::LEGACY, Version::CURRENT] {
+            let mut frame = Vec::new();
             Update::DestroyDevice { id: 300 }
-        ));
-        assert!(matches!(
-            receive(&mut receiver, &mut watchdog, &mut repeater)
+                .encode(protocol, &mut frame)
                 .await
-                .unwrap(),
-            Update::Ping
-        ));
-        assert!(repeater.ticks >= 4);
-        send.await.unwrap();
+                .unwrap();
+            let (mut sender, mut receiver) = tokio_io::duplex(64);
+            let send = tokio::spawn(async move {
+                // A timer fires with one prefix byte read, then with a complete
+                // prefix, then with a partial body. Also verify the following frame.
+                for byte in frame {
+                    sender.write_all(&[byte]).await.unwrap();
+                    time::sleep(Duration::from_millis(12)).await;
+                }
+                Update::Ping.encode(protocol, &mut sender).await.unwrap();
+            });
+            let mut repeater = FakeRepeater::new();
+            let mut watchdog = watchdog();
+            assert!(matches!(
+                receive(protocol, &mut receiver, &mut watchdog, &mut repeater)
+                    .await
+                    .unwrap(),
+                Update::DestroyDevice { id: 300 }
+            ));
+            assert!(matches!(
+                receive(protocol, &mut receiver, &mut watchdog, &mut repeater)
+                    .await
+                    .unwrap(),
+                Update::Ping
+            ));
+            assert!(repeater.ticks >= 4);
+            send.await.unwrap();
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -160,9 +168,14 @@ mod tests {
         sender.write_all(&[0]).await.unwrap();
         let mut repeater = FakeRepeater::new();
         let start = time::Instant::now();
-        let error = receive(&mut receiver, &mut watchdog(), &mut repeater)
-            .await
-            .unwrap_err();
+        let error = receive(
+            Version::CURRENT,
+            &mut receiver,
+            &mut watchdog(),
+            &mut repeater,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         assert!(repeater.ticks > 200);
         assert_eq!(start.elapsed(), Duration::from_millis(1500));
@@ -173,17 +186,27 @@ mod tests {
         let (mut sender, mut receiver) = tokio_io::duplex(64);
         sender.write_all(&[0]).await.unwrap();
         drop(sender);
-        let error = receive(&mut receiver, &mut watchdog(), &mut FakeRepeater::new())
-            .await
-            .unwrap_err();
+        let error = receive(
+            Version::CURRENT,
+            &mut receiver,
+            &mut watchdog(),
+            &mut FakeRepeater::new(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
 
         let (_sender, mut receiver) = tokio_io::duplex(64);
         let mut repeater = FakeRepeater::new();
         repeater.fail = true;
-        let error = receive(&mut receiver, &mut watchdog(), &mut repeater)
-            .await
-            .unwrap_err();
+        let error = receive(
+            Version::CURRENT,
+            &mut receiver,
+            &mut watchdog(),
+            &mut repeater,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     }
 
@@ -192,14 +215,22 @@ mod tests {
         let (mut sender, mut receiver) = tokio_io::duplex(64);
         let send = tokio::spawn(async move {
             time::sleep(Duration::from_millis(25)).await;
-            Update::Ping.encode(&mut sender).await.unwrap();
+            Update::Ping
+                .encode(Version::CURRENT, &mut sender)
+                .await
+                .unwrap();
         });
         let mut repeater = FakeRepeater::new();
         repeater.next = None;
         assert!(matches!(
-            receive(&mut receiver, &mut watchdog(), &mut repeater)
-                .await
-                .unwrap(),
+            receive(
+                Version::CURRENT,
+                &mut receiver,
+                &mut watchdog(),
+                &mut repeater
+            )
+            .await
+            .unwrap(),
             Update::Ping
         ));
         assert_eq!(repeater.ticks, 0);
@@ -212,12 +243,20 @@ mod tests {
         let mut repeater = FakeRepeater::new();
         let mut watchdog = watchdog();
         for _ in 0..100 {
-            Update::Ping.encode(&mut sender).await.unwrap();
+            Update::Ping
+                .encode(Version::CURRENT, &mut sender)
+                .await
+                .unwrap();
             time::advance(Duration::from_millis(1)).await;
             assert!(matches!(
-                receive(&mut receiver, &mut watchdog, &mut repeater)
-                    .await
-                    .unwrap(),
+                receive(
+                    Version::CURRENT,
+                    &mut receiver,
+                    &mut watchdog,
+                    &mut repeater
+                )
+                .await
+                .unwrap(),
                 Update::Ping
             ));
         }
@@ -246,7 +285,7 @@ mod tests {
         }
         let (mut sender, mut receiver) = tokio_io::duplex(64);
         Update::DestroyDevice { id: 7 }
-            .encode(&mut sender)
+            .encode(Version::CURRENT, &mut sender)
             .await
             .unwrap();
         let mut repeater = Overdue {
@@ -254,9 +293,14 @@ mod tests {
             deadline: time::Instant::now().into_std(),
         };
         assert!(matches!(
-            receive(&mut receiver, &mut watchdog(), &mut repeater)
-                .await
-                .unwrap(),
+            receive(
+                Version::CURRENT,
+                &mut receiver,
+                &mut watchdog(),
+                &mut repeater
+            )
+            .await
+            .unwrap(),
             Update::DestroyDevice { id: 7 }
         ));
         assert_eq!(repeater.ticks, 1);

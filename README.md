@@ -24,6 +24,35 @@ Switching between different clients is done by a configurable keyboard shortcut.
   or UAC secure desktop requires the optional virtual HID driver in
   `rkvm-windows-driver`.
 
+## Upgrading from 0.6.1
+
+Upgrade the server first. Keep the existing port, certificate, password and
+client configuration. This fork accepts v5 (0.6.1) and v6 (0.7.x) on the
+same listener. Each connection uses the matching device layout and event
+encoding. Only v6 carries the original input bus and device properties.
+
+A new client also works with a v5 TLS server. If the server announces v5
+without negotiating an ID, the client reconnects once with v5 and the same
+TLS settings. Authentication failures do not trigger version fallback.
+
+## Linux USB output
+
+Linux clients can forward input through a USB device port to another host.
+This requires a USB device (OTG) controller, configfs mounted at
+`/sys/kernel/config` and the libcomposite module. Set `mode = "usb"` in
+`[output]` as shown in `example/client.toml`. USB output supports keyboard
+keys, five standard mouse buttons, relative motion and scrolling. Absolute
+devices and media keys are unsupported in this mode. Omit `[output]` for
+normal Linux uinput, Windows or macOS output.
+
+## Debian/Ubuntu packages
+
+Use `bash packaging/debian/build-deb.sh` for this fork's server-only
+`rkvm-server` package. Upstream's combined package is also available with
+`cargo install cargo-deb` followed by `cargo deb -p rkvm-deb`. Choose one
+package because both install the same server executable. Configure the
+services before enabling them.
+
 ## Manual installation
 If you can, it is strongly recommended to use the [AUR package](https://aur.archlinux.org/packages/rkvm) to install rkvm.  
 Note that the master branch can contain untested and breaking changes - for regular use, it is recommended to pick the latest [release](https://github.com/htrefil/rkvm/releases) instead.
@@ -82,6 +111,11 @@ The server also releases held inputs on the old destination when switching
 machines, so a held key cannot keep repeating on a still-connected old client.
 
 ## Configuration
+Keep TLS enabled for existing clients and fixed switching order. For a
+trusted, isolated network, upstream also supports explicitly omitting both
+`certificate` and `key` on the server and `certificate` on all clients.
+That sends every keystroke in plaintext. Both ends must agree on TLS.
+
 After installation:
 - Generate a certificate and private key using the `rkvm-certificate-gen` tool or provide your own from other sources.
 - For server, place both the certificate and private key in `/etc/rkvm/certificate.pem` and `/etc/rkvm/key.pem` respectively.
@@ -120,7 +154,8 @@ After installation:
 ### Fixed switching order
 
 To cycle through the server, a Windows desktop and a laptop, set one unique
-ID in each client's `client.toml`. Windows Setup also accepts the ID directly.
+top-level ID in each client's `client.toml` before any `[output]` table.
+Windows Setup also accepts the ID directly.
 
 ```toml
 # On the desktop
@@ -146,8 +181,9 @@ position. If the active client disconnects, control returns to the server.
 
 Clients without an ID and unlisted clients come after the listed clients in
 the original connection-slot order. Omitting `client-order` keeps that order
-for everyone. Upgrade both ends to use IDs. With an older v5 peer, the
-connection continues without an ID.
+for everyone. IDs work with this fork's TLS clients on both v5 and v6.
+Stock peers without the ID extension still connect without an ID after
+password authentication.
 
 IDs are case-sensitive and use 1–64 ASCII letters, digits, dots, underscores
 or hyphens. Duplicate entries in the order are invalid. If an ID is already

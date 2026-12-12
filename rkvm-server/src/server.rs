@@ -1,8 +1,10 @@
 use crate::held_inputs::HeldInputs;
 use rkvm_input::abs::{AbsAxis, AbsInfo};
+use rkvm_input::bus::BusType;
 use rkvm_input::event::Event;
 use rkvm_input::key::{Key, KeyEvent};
 use rkvm_input::monitor::Monitor;
+use rkvm_input::property::Property;
 use rkvm_input::rel::RelAxis;
 use rkvm_input::sync::SyncEvent;
 use rkvm_net::auth::{AuthChallenge, AuthResponse, AuthStatus, ClientId};
@@ -16,7 +18,7 @@ use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::time::Instant;
 use thiserror::Error;
-use tokio::io::{AsyncWriteExt, BufStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, Receiver, Sender};
@@ -82,7 +84,7 @@ pub enum Error {
 
 pub async fn run(
     listen: SocketAddr,
-    acceptor: TlsAcceptor,
+    acceptor: Option<TlsAcceptor>,
     password: &str,
     switch_keys: &HashSet<Key>,
     propagate_switch_keys: bool,
@@ -139,12 +141,14 @@ pub async fn run(
                     .map(|(id, device)| Update::CreateDevice {
                         id,
                         name: device.name.clone(),
+                        bus_type: device.bus_type,
                         version: device.version,
                         vendor: device.vendor,
                         product: device.product,
                         rel: device.rel.clone(),
                         abs: device.abs.clone(),
                         keys: device.keys.clone(),
+                        properties: device.properties.clone(),
                         delay: device.delay,
                         period: device.period,
                     })
@@ -158,23 +162,27 @@ pub async fn run(
                 let name = interceptor.name().to_owned();
                 let id = devices.vacant_key();
                 let version = interceptor.version();
+                let bus_type = interceptor.bus_type();
                 let vendor = interceptor.vendor();
                 let product = interceptor.product();
                 let rel = interceptor.rel().collect::<HashSet<_>>();
                 let abs = interceptor.abs().collect::<HashMap<_,_>>();
                 let keys = interceptor.key().collect::<HashSet<_>>();
+                let properties = interceptor.property().collect::<HashSet<_>>();
                 let repeat = interceptor.repeat();
 
                 for (_, client) in &clients {
                     let update = Update::CreateDevice {
                         id,
                         name: name.clone(),
+                        bus_type,
                         version: version.clone(),
                         vendor: vendor.clone(),
                         product: product.clone(),
                         rel: rel.clone(),
                         abs: abs.clone(),
                         keys: keys.clone(),
+                        properties: properties.clone(),
                         delay: repeat.delay,
                         period: repeat.period,
                     };
@@ -185,6 +193,8 @@ pub async fn run(
                 let (interceptor_sender, mut interceptor_receiver) = mpsc::channel(32);
                 devices.insert(Device {
                     name,
+                    bus_type,
+                    properties,
                     version,
                     vendor,
                     product,
@@ -407,6 +417,8 @@ fn update_switch_chord(
 
 struct Device {
     name: CString,
+    bus_type: BusType,
+    properties: HashSet<Property>,
     vendor: u16,
     product: u16,
     version: u16,
@@ -752,6 +764,8 @@ mod forwarding_tests {
             let mut devices = Slab::new();
             let id = devices.insert(Device {
                 name: CString::new("recording test device").unwrap(),
+                bus_type: BusType::Usb,
+                properties: HashSet::new(),
                 version: 0,
                 vendor: 0,
                 product: 0,
@@ -970,63 +984,82 @@ mod forwarding_tests {
 enum ClientError {
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error("Incompatible client version (got {client}, expected {server})")]
-    Version { server: Version, client: Version },
+    #[error("Incompatible client version (got {client}, supported v5 and v6)")]
+    Version { client: Version },
     #[error("Invalid password")]
     Auth,
     #[error("Client ID is already connected")]
     DuplicateClientId,
     #[error(transparent)]
-    Rand(#[from] rand::Error),
+    Rand(#[from] rand::rngs::SysError),
 }
 
 async fn client(
     stream: TcpStream,
-    acceptor: TlsAcceptor,
+    acceptor: Option<TlsAcceptor>,
     password: &str,
     addr: SocketAddr,
     registrations: Sender<Registration>,
 ) -> Result<(), ClientError> {
     // Send input events promptly even when the receiver delays its TCP ACK.
     stream.set_nodelay(true)?;
-    let stream = rkvm_net::timeout(rkvm_net::TLS_TIMEOUT, acceptor.accept(stream)).await?;
-    let with_client_id =
-        stream.get_ref().1.alpn_protocol() == Some(rkvm_net::version::CLIENT_ID_ALPN);
-    tracing::info!("TLS connected");
+    match acceptor {
+        Some(acceptor) => {
+            let stream = rkvm_net::timeout(rkvm_net::TLS_TIMEOUT, acceptor.accept(stream)).await?;
+            let id_version = Version::client_id_version(stream.get_ref().1.alpn_protocol());
+            tracing::info!("TLS connected");
+            session(stream, id_version, password, addr, registrations).await
+        }
+        None => session(stream, None, password, addr, registrations).await,
+    }
+}
 
+async fn session<S: AsyncRead + AsyncWrite + Send + Unpin>(
+    stream: S,
+    id_version: Option<Version>,
+    password: &str,
+    addr: SocketAddr,
+    registrations: Sender<Registration>,
+) -> Result<(), ClientError> {
     let mut stream = BufStream::with_capacity(1024, 1024, stream);
-
+    // Released clients send their version immediately and require an exact
+    // match. Read first so each connection gets its own matching wire format.
+    let version = rkvm_net::timeout(rkvm_net::READ_TIMEOUT, Version::decode(&mut stream)).await?;
+    if !matches!(version, Version::LEGACY | Version::CURRENT)
+        || id_version.is_some_and(|expected| expected != version)
+    {
+        return Err(ClientError::Version { client: version });
+    }
     rkvm_net::timeout(rkvm_net::WRITE_TIMEOUT, async {
-        Version::CURRENT.encode(&mut stream).await?;
-        stream.flush().await?;
-
-        Ok(())
+        version.encode(&mut stream).await?;
+        stream.flush().await
     })
     .await?;
-
-    let version = rkvm_net::timeout(rkvm_net::READ_TIMEOUT, Version::decode(&mut stream)).await?;
-    if version != Version::CURRENT {
-        return Err(ClientError::Version {
-            server: Version::CURRENT,
-            client: version,
-        });
-    }
 
     let challenge = AuthChallenge::generate().await?;
 
     rkvm_net::timeout(rkvm_net::WRITE_TIMEOUT, async {
-        challenge.encode(&mut stream).await?;
+        challenge.encode(version, &mut stream).await?;
         stream.flush().await?;
 
         Ok(())
     })
     .await?;
 
-    let response =
-        rkvm_net::timeout(rkvm_net::READ_TIMEOUT, AuthResponse::decode(&mut stream)).await?;
+    let response = rkvm_net::timeout(
+        rkvm_net::READ_TIMEOUT,
+        AuthResponse::decode(version, &mut stream),
+    )
+    .await?;
     let registration = if response.verify(&challenge, password) {
-        let client_id = if with_client_id {
-            Some(rkvm_net::timeout(rkvm_net::READ_TIMEOUT, ClientId::decode(&mut stream)).await?)
+        let client_id = if id_version.is_some() {
+            Some(
+                rkvm_net::timeout(
+                    rkvm_net::READ_TIMEOUT,
+                    ClientId::decode(version, &mut stream),
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -1053,7 +1086,7 @@ async fn client(
     };
 
     rkvm_net::timeout(rkvm_net::WRITE_TIMEOUT, async {
-        status.encode(&mut stream).await?;
+        status.encode(version, &mut stream).await?;
         stream.flush().await?;
 
         Ok(())
@@ -1061,7 +1094,7 @@ async fn client(
     .await?;
 
     let (mut init_updates, mut receiver) = registration?;
-    tracing::info!("Authenticated successfully");
+    tracing::info!(%version, "Authenticated successfully");
 
     let mut interval = time::interval(rkvm_net::PING_INTERVAL);
 
@@ -1087,9 +1120,10 @@ async fn client(
             None => break,
         };
 
+        let is_ping = matches!(update, Update::Ping);
         let start = Instant::now();
         rkvm_net::timeout(rkvm_net::WRITE_TIMEOUT, async {
-            update.encode(&mut stream).await?;
+            version.write_update(&mut stream, update).await?;
             stream.flush().await?;
 
             Ok(())
@@ -1097,12 +1131,12 @@ async fn client(
         .await?;
         let duration = start.elapsed();
 
-        if let Update::Ping = update {
+        if is_ping {
             // Keeping these as debug because it's not as frequent as other updates.
             tracing::debug!(duration = ?duration, "Sent ping");
 
             let start = Instant::now();
-            rkvm_net::timeout(rkvm_net::READ_TIMEOUT, Pong::decode(&mut stream)).await?;
+            rkvm_net::timeout(rkvm_net::READ_TIMEOUT, Pong::decode(version, &mut stream)).await?;
             let duration = start.elapsed();
 
             tracing::debug!(duration = ?duration, "Received pong");
@@ -1112,4 +1146,92 @@ async fn client(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use tokio::io::{duplex, AsyncReadExt};
+
+    #[tokio::test]
+    async fn version_and_id_are_negotiated_per_connection() {
+        for (wire, alpn) in [
+            (5, None),
+            (5, Some(&b"rkvm/5+client-id"[..])),
+            (6, None),
+            (6, Some(&b"rkvm/6+client-id"[..])),
+        ] {
+            let (mut peer, server) = duplex(512);
+            let addr = ([127, 0, 0, 1], 5258).into();
+            let (tx, mut registrations) = mpsc::channel(1);
+            let task = tokio::spawn(session(
+                server,
+                Version::client_id_version(alpn),
+                "test",
+                addr,
+                tx,
+            ));
+            peer.write_u16_le(wire).await.unwrap();
+            assert_eq!(peer.read_u16_le().await.unwrap(), wire);
+            let protocol = if wire == 5 {
+                Version::LEGACY
+            } else {
+                Version::CURRENT
+            };
+            let challenge = AuthChallenge::decode(protocol, &mut peer).await.unwrap();
+            challenge
+                .respond("test")
+                .encode(protocol, &mut peer)
+                .await
+                .unwrap();
+            let id = alpn.map(|_| ClientId::try_from("desktop".to_owned()).unwrap());
+            if let Some(label) = &id {
+                label.encode(protocol, &mut peer).await.unwrap();
+            }
+            let registration = registrations.recv().await.unwrap();
+            assert_eq!(registration.client_id, id);
+            let (updates, rx) = mpsc::channel(1);
+            registration
+                .ready
+                .send(Some((VecDeque::new(), rx)))
+                .unwrap();
+            assert_eq!(
+                AuthStatus::decode(protocol, &mut peer).await.unwrap(),
+                AuthStatus::Passed
+            );
+            // A missing or unexpected ID must not consume any part of the first update.
+            let mut ping = [0; 3];
+            peer.read_exact(&mut ping).await.unwrap();
+            assert_eq!(ping, [0, 1, 3]);
+            peer.write_all(&[0, 0]).await.unwrap();
+            updates
+                .send(Update::DestroyDevice { id: 300 })
+                .await
+                .unwrap();
+            assert!(matches!(
+                protocol.read_update(&mut peer).await.unwrap(),
+                Update::DestroyDevice { id: 300 }
+            ));
+            drop(updates);
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_version_or_conflicting_id_extension_never_registers() {
+        for (wire, requested) in [
+            (4, None),
+            (7, None),
+            (5, Some(Version::CURRENT)),
+            (6, Some(Version::LEGACY)),
+        ] {
+            let (mut peer, server) = duplex(32);
+            let (tx, mut registrations) = mpsc::channel(1);
+            peer.write_u16_le(wire).await.unwrap();
+            let result =
+                session(server, requested, "test", ([127, 0, 0, 1], 5258).into(), tx).await;
+            assert!(matches!(result, Err(ClientError::Version { .. })));
+            assert!(registrations.recv().await.is_none());
+        }
+    }
 }

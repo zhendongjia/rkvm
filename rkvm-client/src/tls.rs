@@ -3,7 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::fs;
-use tokio_rustls::rustls::{self, Certificate, ClientConfig, RootCertStore};
+use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
+use tokio_rustls::rustls::pki_types::CertificateDer;
+use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
 #[derive(Error, Debug)]
@@ -12,26 +14,23 @@ pub enum Error {
     Rustls(#[from] rustls::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error(transparent)]
+    Pem(#[from] pem::Error),
 }
 
 pub async fn configure(certificate: &Path, with_client_id: bool) -> Result<TlsConnector, Error> {
     let certificate = fs::read(certificate).await?;
-    let certificates = rustls_pemfile::certs(&mut certificate.as_slice())?;
 
     let mut store = RootCertStore::empty();
-    for certificate in certificates {
-        store.add(&Certificate(certificate))?;
+    for certificate in CertificateDer::pem_slice_iter(&certificate) {
+        store.add(certificate?)?;
     }
 
     let mut config = ClientConfig::builder()
-        .with_safe_defaults()
         .with_root_certificates(store)
         .with_no_client_auth();
     if with_client_id {
-        config
-            .alpn_protocols
-            .push(rkvm_net::version::CLIENT_ID_ALPN.to_vec());
+        config.alpn_protocols = rkvm_net::version::client_id_protocols();
     }
-
     Ok(Arc::new(config).into())
 }

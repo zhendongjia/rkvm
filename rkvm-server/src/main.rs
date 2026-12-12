@@ -69,10 +69,29 @@ async fn main() -> ExitCode {
         }
     };
 
-    let acceptor = match tls::configure(&config.certificate, &config.key).await {
-        Ok(acceptor) => acceptor,
+    use tokio::signal::unix::{self, SignalKind};
+    let acceptor = match (&config.certificate, &config.key) {
+        (Some(certificate), Some(key)) => match tls::configure(certificate, key).await {
+            Ok(acceptor) => Some(acceptor),
+            Err(err) => {
+                tracing::error!("Error configuring TLS: {}", err);
+                return ExitCode::FAILURE;
+            }
+        },
+        (None, None) => {
+            tracing::warn!("TLS is disabled, all traffic including keystrokes is sent unencrypted");
+            None
+        }
+        _ => {
+            tracing::error!("Error configuring TLS: certificate and key must be set together");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut terminate = match unix::signal(SignalKind::terminate()) {
+        Ok(terminate) => terminate,
         Err(err) => {
-            tracing::error!("Error configuring TLS: {}", err);
+            tracing::error!("Error setting up signal handler: {}", err);
             return ExitCode::FAILURE;
         }
     };
@@ -93,6 +112,9 @@ async fn main() -> ExitCode {
                 tracing::error!("Error: {}", err);
                 return ExitCode::FAILURE;
             }
+        }
+        _ = terminate.recv() => {
+            tracing::info!("Exiting on signal");
         }
         // This is needed to properly clean libevdev stuff up.
         result = signal::ctrl_c() => {

@@ -1,7 +1,11 @@
 mod client;
 mod config;
+mod output;
 mod tls;
+mod uinput;
 mod updates;
+#[cfg(target_os = "linux")]
+mod usb;
 #[cfg(target_os = "windows")]
 mod windows_service;
 
@@ -124,23 +128,57 @@ async fn run_client(args: Args) -> ExitCode {
         }
     };
 
-    let connector = match tls::configure(&config.certificate, config.client_id.is_some()).await {
-        Ok(connector) => connector,
-        Err(err) => {
-            tracing::error!("Error configuring TLS: {}", err);
+    let connector = match &config.certificate {
+        Some(certificate) => match tls::configure(certificate, config.client_id.is_some()).await {
+            Ok(connector) => Some(connector),
+            Err(err) => {
+                tracing::error!("Error configuring TLS: {}", err);
+                return ExitCode::FAILURE;
+            }
+        },
+        None if config.client_id.is_some() => {
+            tracing::error!("client-id requires a TLS certificate");
             return ExitCode::FAILURE;
+        }
+        None => {
+            tracing::warn!("TLS is disabled, all traffic including keystrokes is sent unencrypted");
+            None
         }
     };
 
+    // Set up before connecting, so that misconfiguration is reported right away.
+    match &config.output {
+        config::Output::Uinput => run(&args, &config, connector, uinput::Uinput::new()).await,
+        #[cfg(target_os = "linux")]
+        config::Output::Usb(usb) => {
+            let usb = match usb::Usb::new(usb).await {
+                Ok(usb) => usb,
+                Err(err) => {
+                    tracing::error!("Error setting up USB gadget: {}", err);
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            run(&args, &config, connector, usb).await
+        }
+    }
+}
+
+async fn run<T: output::Output>(
+    args: &Args,
+    config: &Config,
+    connector: Option<tokio_rustls::TlsConnector>,
+    mut output: T,
+) -> ExitCode {
     tokio::select! {
-        result = client::run(&config, connector) => {
+        result = client::run(config, connector, &mut output) => {
             if let Err(err) = result {
                 tracing::error!("Error: {}", err);
                 return ExitCode::FAILURE;
             }
         }
         // This is needed to properly clean libevdev stuff up.
-        result = shutdown_signal(stop_event(&args)) => {
+        result = shutdown_signal(stop_event(args)) => {
             if let Err(err) = result {
                 tracing::error!("Error setting up signal handler: {}", err);
                 return ExitCode::FAILURE;
@@ -170,7 +208,7 @@ async fn shutdown_signal(stop_event: Option<String>) -> io::Result<()> {
     }
 
     let _ = stop_event;
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
         tokio::select! {
@@ -178,6 +216,6 @@ async fn shutdown_signal(stop_event: Option<String>) -> io::Result<()> {
             _ = terminate.recv() => Ok(()),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     signal::ctrl_c().await
 }

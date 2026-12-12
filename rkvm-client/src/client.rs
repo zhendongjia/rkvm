@@ -1,124 +1,20 @@
-use crate::updates::{self, Repeater};
-use rkvm_input::writer::Writer;
-use rkvm_net::auth::{AuthChallenge, AuthStatus};
+use crate::config::Config;
+use crate::updates;
+use rkvm_net::auth::{AuthChallenge, AuthStatus, ClientId};
 use rkvm_net::message::Message;
 use rkvm_net::version::Version;
 use rkvm_net::{Pong, Update};
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
 use std::io;
-#[cfg(target_os = "windows")]
-use std::time::Duration;
+use std::net::IpAddr;
 use std::time::Instant;
 use thiserror::Error;
-use tokio::io::{AsyncWriteExt, BufStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufStream};
 use tokio::net::TcpStream;
 use tokio::time;
-use tokio_rustls::rustls::ServerName;
+use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
-struct Writers {
-    devices: HashMap<usize, Writer>,
-    #[cfg(target_os = "windows")]
-    errors: InputErrorReporter,
-}
-
-impl Writers {
-    fn new() -> Self {
-        Self {
-            devices: HashMap::new(),
-            #[cfg(target_os = "windows")]
-            errors: InputErrorReporter::default(),
-        }
-    }
-
-    async fn write(&mut self, id: usize, event: &rkvm_input::event::Event) -> Result<(), Error> {
-        let result = self
-            .devices
-            .get_mut(&id)
-            .ok_or_else(|| {
-                Error::Network(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Server sent an event to a nonexistent device",
-                ))
-            })?
-            .write(event)
-            .await;
-
-        match result {
-            Ok(()) => Ok(()),
-            #[cfg(target_os = "windows")]
-            Err(err) => {
-                self.errors.report(id, "event", &err);
-                Ok(())
-            }
-            #[cfg(not(target_os = "windows"))]
-            Err(err) => Err(Error::Input(err)),
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-#[derive(Default)]
-struct InputErrorReporter {
-    last_warning: Option<Instant>,
-    suppressed: usize,
-}
-
-#[cfg(target_os = "windows")]
-impl InputErrorReporter {
-    fn report(&mut self, id: usize, operation: &'static str, err: &io::Error) {
-        let now = Instant::now();
-        if self
-            .last_warning
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-        {
-            self.suppressed += 1;
-            return;
-        }
-
-        let suppressed = std::mem::take(&mut self.suppressed);
-        self.last_warning = Some(now);
-        tracing::warn!(
-            id,
-            operation,
-            suppressed,
-            error = %err,
-            "Windows rejected remote input; keeping the server connection alive"
-        );
-    }
-}
-
-impl Repeater for Writers {
-    fn deadline(&self) -> Option<Instant> {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        {
-            self.devices.values().filter_map(Writer::next_repeat).min()
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            None
-        }
-    }
-
-    fn repeat(&mut self, now: Instant) -> io::Result<()> {
-        #[cfg(target_os = "macos")]
-        for writer in self.devices.values_mut() {
-            writer.repeat(now)?;
-        }
-        #[cfg(target_os = "windows")]
-        for (id, writer) in &mut self.devices {
-            if let Err(err) = writer.repeat(now) {
-                self.errors.report(*id, "repeat", &err);
-            }
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            let _ = now;
-        }
-        Ok(())
-    }
-}
+use crate::output::{Device, Output};
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -145,43 +41,94 @@ fn require_post_access() -> Result<(), Error> {
     Ok(())
 }
 
-pub async fn run(config: &crate::config::Config, connector: TlsConnector) -> Result<(), Error> {
-    // Do not occupy a switching slot when macOS denies event posting.
+// The server sent something that doesn't make sense.
+pub fn protocol_error(message: &str) -> Error {
+    Error::Network(io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+pub async fn run<T: Output>(
+    config: &Config,
+    connector: Option<TlsConnector>,
+    output: &mut T,
+) -> Result<(), Error> {
+    // A denied session should not occupy a switching slot.
     #[cfg(target_os = "macos")]
     require_post_access()?;
+
+    let first = connect(config, connector.as_ref(), Version::CURRENT, output).await;
+    // Old servers without a negotiated ID announce v5 before authentication.
+    // Retry once with the same TLS configuration, never on I/O or auth errors.
+    match first {
+        Err(Error::Version {
+            server: Version::LEGACY,
+            client: Version::CURRENT,
+        }) if connector.is_some() => {
+            tracing::info!("Reconnecting to a v5 server");
+            connect(config, connector.as_ref(), Version::LEGACY, output).await
+        }
+        other => other,
+    }
+}
+
+async fn connect<T: Output>(
+    config: &Config,
+    connector: Option<&TlsConnector>,
+    preferred: Version,
+    output: &mut T,
+) -> Result<(), Error> {
     let hostname = &config.server.hostname;
     let port = config.server.port;
     // Intentionally don't impose any timeout for TCP connect.
     let stream = match hostname {
         ServerName::DnsName(name) => TcpStream::connect(&(name.as_ref(), port)).await,
-        ServerName::IpAddress(address) => TcpStream::connect(&(*address, port)).await,
+        ServerName::IpAddress(address) => TcpStream::connect(&(IpAddr::from(*address), port)).await,
         _ => unimplemented!("Unhandled rustls ServerName variant: {:?}", hostname),
     }
     .map_err(Error::Network)?;
 
+    stream.set_nodelay(true).map_err(Error::Network)?;
     tracing::info!("Connected to server");
 
-    let stream = rkvm_net::timeout(
-        rkvm_net::TLS_TIMEOUT,
-        connector.connect(hostname.clone(), stream),
-    )
-    .await
-    .map_err(Error::Network)?;
+    match connector {
+        Some(connector) => {
+            let stream = rkvm_net::timeout(
+                rkvm_net::TLS_TIMEOUT,
+                connector.connect(hostname.clone(), stream),
+            )
+            .await
+            .map_err(Error::Network)?;
 
-    tracing::info!("TLS connected");
+            tracing::info!("TLS connected");
 
-    let client_id = config
-        .client_id
-        .as_ref()
-        .filter(|_| stream.get_ref().1.alpn_protocol() == Some(rkvm_net::version::CLIENT_ID_ALPN));
-    if config.client_id.is_some() && client_id.is_none() {
-        tracing::warn!("Server does not support client IDs, connecting without one");
+            let id_version = Version::client_id_version(stream.get_ref().1.alpn_protocol());
+            let client_id = config.client_id.as_ref().filter(|_| id_version.is_some());
+            if config.client_id.is_some() && client_id.is_none() {
+                tracing::warn!("Server does not support client IDs, connecting without one");
+            }
+            session(
+                stream,
+                id_version.unwrap_or(preferred),
+                client_id,
+                &config.password,
+                output,
+            )
+            .await
+        }
+        None => session(stream, preferred, None, &config.password, output).await,
     }
+}
 
+async fn session<S: AsyncRead + AsyncWrite + Send + Unpin, T: Output>(
+    stream: S,
+    protocol: Version,
+    client_id: Option<&ClientId>,
+    password: &str,
+    output: &mut T,
+) -> Result<(), Error> {
     let mut stream = BufStream::with_capacity(1024, 1024, stream);
 
     rkvm_net::timeout(rkvm_net::WRITE_TIMEOUT, async {
-        Version::CURRENT.encode(&mut stream).await?;
+        protocol.encode(&mut stream).await?;
         stream.flush().await?;
 
         Ok(())
@@ -193,23 +140,26 @@ pub async fn run(config: &crate::config::Config, connector: TlsConnector) -> Res
         .await
         .map_err(Error::Network)?;
 
-    if version != Version::CURRENT {
+    if version != protocol {
         return Err(Error::Version {
-            server: Version::CURRENT,
-            client: version,
+            server: version,
+            client: protocol,
         });
     }
 
-    let challenge = rkvm_net::timeout(rkvm_net::READ_TIMEOUT, AuthChallenge::decode(&mut stream))
-        .await
-        .map_err(Error::Network)?;
+    let challenge = rkvm_net::timeout(
+        rkvm_net::READ_TIMEOUT,
+        AuthChallenge::decode(protocol, &mut stream),
+    )
+    .await
+    .map_err(Error::Network)?;
 
-    let response = challenge.respond(&config.password);
+    let response = challenge.respond(password);
 
     rkvm_net::timeout(rkvm_net::WRITE_TIMEOUT, async {
-        response.encode(&mut stream).await?;
+        response.encode(protocol, &mut stream).await?;
         if let Some(id) = client_id {
-            id.encode(&mut stream).await?;
+            id.encode(protocol, &mut stream).await?;
         }
         stream.flush().await?;
 
@@ -218,9 +168,12 @@ pub async fn run(config: &crate::config::Config, connector: TlsConnector) -> Res
     .await
     .map_err(Error::Network)?;
 
-    let status = rkvm_net::timeout(rkvm_net::READ_TIMEOUT, AuthStatus::decode(&mut stream))
-        .await
-        .map_err(Error::Network)?;
+    let status = rkvm_net::timeout(
+        rkvm_net::READ_TIMEOUT,
+        AuthStatus::decode(protocol, &mut stream),
+    )
+    .await
+    .map_err(Error::Network)?;
 
     match status {
         AuthStatus::Passed => {}
@@ -228,18 +181,17 @@ pub async fn run(config: &crate::config::Config, connector: TlsConnector) -> Res
         AuthStatus::DuplicateClientId => return Err(Error::DuplicateClientId),
     }
 
-    tracing::info!("Authenticated successfully");
+    tracing::info!(%protocol, "Authenticated successfully");
 
     let mut start = Instant::now();
 
     let mut interval = time::interval(rkvm_net::PING_INTERVAL + rkvm_net::READ_TIMEOUT);
-    let mut writers = Writers::new();
 
     // Interval ticks immediately after creation.
     interval.tick().await;
 
     loop {
-        let update = updates::receive(&mut stream, &mut interval, &mut writers)
+        let update = updates::receive(protocol, &mut stream, &mut interval, output)
             .await
             .map_err(|err| match err {
                 updates::ReceiveError::Network(err) => Error::Network(err),
@@ -250,77 +202,66 @@ pub async fn run(config: &crate::config::Config, connector: TlsConnector) -> Res
             Update::CreateDevice {
                 id,
                 name,
+                bus_type,
                 vendor,
                 product,
                 version,
                 rel,
                 abs,
                 keys,
+                properties,
                 delay,
                 period,
             } => {
-                let entry = writers.devices.entry(id);
-                if let Entry::Occupied(_) = entry {
-                    return Err(Error::Network(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Server created the same device twice",
-                    )));
-                }
-
-                let writer = async {
-                    Writer::builder()?
-                        .name(&name)
-                        .vendor(vendor)
-                        .product(product)
-                        .version(version)
-                        .rel(rel)?
-                        .abs(abs)?
-                        .key(keys)?
-                        .delay(delay)?
-                        .period(period)?
-                        .build()
-                        .await
-                }
-                .await
-                .map_err(Error::Input)?;
-
-                entry.or_insert(writer);
+                output
+                    .create_device(
+                        id,
+                        Device {
+                            name: name.clone(),
+                            bus_type,
+                            vendor,
+                            product,
+                            version,
+                            rel,
+                            abs,
+                            keys,
+                            properties,
+                            delay,
+                            period,
+                        },
+                    )
+                    .await?;
 
                 tracing::info!(
-                    id = %id,
-                    name = ?name,
-                    vendor = %vendor,
-                    product = %product,
-                    version = %version,
+                    %id,
+                    ?name,
+                    %vendor,
+                    %product,
+                    %version,
                     "Created new device"
                 );
             }
             Update::DestroyDevice { id } => {
-                if writers.devices.remove(&id).is_none() {
-                    return Err(Error::Network(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Server destroyed a nonexistent device",
-                    )));
-                }
+                output.destroy_device(id).await?;
 
-                tracing::info!(id = %id, "Destroyed device");
+                tracing::info!(%id, "Destroyed device");
             }
             Update::Event { id, event } => {
-                writers.write(id, &event).await?;
+                output.write(id, &event).await?;
 
-                tracing::trace!(id = %id, "Wrote an event to device");
+                tracing::trace!(%id, "Wrote an event to device");
             }
             Update::Ping => {
                 #[cfg(target_os = "macos")]
                 require_post_access()?;
                 let duration = start.elapsed();
-                tracing::debug!(duration = ?duration, "Received ping");
+                tracing::debug!(?duration, "Received ping");
 
                 start = Instant::now();
                 interval.reset();
 
                 rkvm_net::timeout(rkvm_net::WRITE_TIMEOUT, async {
-                    Pong.encode(&mut stream).await?;
+                    Pong.encode(protocol, &mut stream).await?;
                     stream.flush().await?;
 
                     Ok(())
@@ -329,7 +270,7 @@ pub async fn run(config: &crate::config::Config, connector: TlsConnector) -> Res
                 .map_err(Error::Network)?;
 
                 let duration = start.elapsed();
-                tracing::debug!(duration = ?duration, "Sent pong");
+                tracing::debug!(?duration, "Sent pong");
             }
         }
     }
