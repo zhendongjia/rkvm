@@ -106,7 +106,7 @@ async fn run_client(args: Args) -> ExitCode {
         }
     };
 
-    let connector = match tls::configure(&config.certificate).await {
+    let connector = match tls::configure(&config.certificate, config.client_id.is_some()).await {
         Ok(connector) => connector,
         Err(err) => {
             tracing::error!("Error configuring TLS: {}", err);
@@ -115,7 +115,7 @@ async fn run_client(args: Args) -> ExitCode {
     };
 
     tokio::select! {
-        result = client::run(&config.server.hostname, config.server.port, connector, &config.password) => {
+        result = client::run(&config, connector) => {
             if let Err(err) = result {
                 tracing::error!("Error: {}", err);
                 return ExitCode::FAILURE;

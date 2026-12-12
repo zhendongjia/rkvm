@@ -1,4 +1,6 @@
 server = "myserver.local:5258"
+# Optional unique label for the server's client-order. Pick one per machine.
+# client-id = "win-desktop"
 certificate = "/etc/rkvm/certificate.pem"
 
 # This is to prevent malicious clients from connecting to the server.

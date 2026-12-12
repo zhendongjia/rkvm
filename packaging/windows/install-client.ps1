@@ -20,7 +20,11 @@ $executable = Join-Path $InstallDirectory 'rkvm-client.exe'
 $certificate = Join-Path $dataDirectory 'certificate.pem'
 $config = Join-Path $dataDirectory 'client.toml'
 $password = $env:RKVM_SETUP_PASSWORD
+$clientId = $env:RKVM_SETUP_CLIENT_ID
 
+if ($clientId -and $clientId -cnotmatch '\A[A-Za-z0-9._-]{1,64}\z') {
+    throw 'Invalid client ID. Use up to 64 ASCII letters, digits, dots, underscores or hyphens.'
+}
 if (-not $password) {
     throw 'The shared password was not provided by the installer.'
 }
@@ -112,6 +116,9 @@ $contents = @(
     "certificate = $(ConvertTo-TomlString $certificateForConfig)",
     "password = $(ConvertTo-TomlString $password)"
 ) -join "`n"
+if ($clientId) {
+    $contents += "`nclient-id = $(ConvertTo-TomlString $clientId)"
+}
 [IO.File]::WriteAllText($config, $contents + "`n", [Text.UTF8Encoding]::new($false))
 
 foreach ($logName in @('service.log', 'client-service.log')) {

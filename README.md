@@ -114,6 +114,43 @@ After installation:
   # systemctl start rkvm-client
   ```
 
+### Fixed switching order
+
+To cycle through the server, a Windows desktop and a laptop, set one unique
+ID in each client's `client.toml`. Windows Setup also accepts the ID directly.
+
+```toml
+# On the desktop
+client-id = "win-desktop"
+```
+
+```toml
+# On the laptop
+client-id = "laptop"
+```
+
+In the server's `/etc/rkvm/server.toml`, add the two clients in order.
+
+```toml
+client-order = ["win-desktop", "laptop"]
+```
+
+Restart the affected services after editing their configuration. With the
+example shortcut, press and release left Ctrl + left Alt once per step.
+The cycle is server → win-desktop → laptop → server, regardless of IP address
+or connection order. Offline clients are skipped and rejoin in their original
+position. If the active client disconnects, control returns to the server.
+
+Clients without an ID and unlisted clients come after the listed clients in
+the original connection-slot order. Omitting `client-order` keeps that order
+for everyone. Upgrade both ends to use IDs. With an older v5 peer, the
+connection continues without an ID.
+
+IDs are case-sensitive and use 1–64 ASCII letters, digits, dots, underscores
+or hyphens. Duplicate entries in the order are invalid. If an ID is already
+online, a second connection with that ID is rejected. IDs are routing labels.
+All clients still share the password and can claim any available ID.
+
 ## Why rkvm and not Barrier/Synergy?
 The author of this program had a lot of problems with said programs, namely his keyboard layout (Czech) not being supported properly, which stems from the fact that the programs send characters which it then attempts to translate back into keycodes. rkvm takes a different approach to solving this problem and doesn't assume anything about your keyboard layout -- it sends raw keycodes only.
 

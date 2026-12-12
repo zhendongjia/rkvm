@@ -14,7 +14,7 @@ pub enum Error {
     Io(#[from] io::Error),
 }
 
-pub async fn configure(certificate: &Path) -> Result<TlsConnector, Error> {
+pub async fn configure(certificate: &Path, with_client_id: bool) -> Result<TlsConnector, Error> {
     let certificate = fs::read(certificate).await?;
     let certificates = rustls_pemfile::certs(&mut certificate.as_slice())?;
 
@@ -23,12 +23,15 @@ pub async fn configure(certificate: &Path) -> Result<TlsConnector, Error> {
         store.add(&Certificate(certificate))?;
     }
 
-    let config = Arc::new(
-        ClientConfig::builder()
-            .with_safe_defaults()
-            .with_root_certificates(store)
-            .with_no_client_auth(),
-    );
+    let mut config = ClientConfig::builder()
+        .with_safe_defaults()
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    if with_client_id {
+        config
+            .alpn_protocols
+            .push(rkvm_net::version::CLIENT_ID_ALPN.to_vec());
+    }
 
-    Ok(config.into())
+    Ok(Arc::new(config).into())
 }

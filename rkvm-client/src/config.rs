@@ -1,3 +1,4 @@
+use rkvm_net::auth::ClientId;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::fmt::{self, Formatter};
@@ -10,6 +11,7 @@ use tokio_rustls::rustls::ServerName;
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
     pub server: Server,
+    pub client_id: Option<ClientId>,
     pub certificate: PathBuf,
     pub password: String,
 }
@@ -124,5 +126,22 @@ mod tests {
     fn example_parses() {
         let config = include_str!("../../example/client.toml");
         toml::from_str::<Config>(config).unwrap();
+    }
+
+    #[test]
+    fn client_id_must_be_a_short_nonempty_label() {
+        let config = include_str!("../../example/client.toml");
+        for invalid in ["", "two words", "a/b", "é", &"x".repeat(65)] {
+            let text = format!("{config}\nclient-id = \"{invalid}\"");
+            assert!(
+                toml::from_str::<Config>(&text).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+        for valid in ["win-PC_1.local", &"x".repeat(64)] {
+            let text = format!("{config}\nclient-id = \"{valid}\"");
+            let config = toml::from_str::<Config>(&text).unwrap();
+            assert_eq!(config.client_id.unwrap().to_string(), valid);
+        }
     }
 }

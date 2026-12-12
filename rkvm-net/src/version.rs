@@ -4,6 +4,10 @@ use std::fmt::{self, Display, Formatter};
 use std::io::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// Only peers negotiating this ALPN value send a ClientId frame immediately
+/// after AuthResponse. With no ALPN selection the entire v5 exchange is unchanged.
+pub const CLIENT_ID_ALPN: &[u8] = b"rkvm/5+client-id";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Version(u16);
 

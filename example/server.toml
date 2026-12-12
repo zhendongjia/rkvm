@@ -1,6 +1,9 @@
 listen = "0.0.0.0:5258"
 # See `switch-keys.md` in the repository root for the list of all possible keys.
 switch-keys = ["left-alt", "left-ctrl"]
+# Optional cycle: server -> win-desktop -> laptop -> server.
+# Offline IDs are skipped. Other connected clients follow the listed ones.
+# client-order = ["win-desktop", "laptop"]
 # Whether switch key presses should be propagated on the server and its clients.
 # Optional, defaults to true.
 # propagate-switch-keys = true

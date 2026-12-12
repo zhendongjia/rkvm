@@ -72,11 +72,12 @@ pub async fn configure(certificate: &Path, key: &Path) -> Result<TlsAcceptor, Er
 
     let key = key.ok_or(Error::NoKeys)?;
 
-    ServerConfig::builder()
+    let mut config = ServerConfig::builder()
         .with_safe_defaults()
         .with_no_client_auth()
-        .with_single_cert(certificates, key)
-        .map(Arc::new)
-        .map(Into::into)
-        .map_err(Into::into)
+        .with_single_cert(certificates, key)?;
+    config
+        .alpn_protocols
+        .push(rkvm_net::version::CLIENT_ID_ALPN.to_vec());
+    Ok(Arc::new(config).into())
 }

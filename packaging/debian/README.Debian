@@ -20,5 +20,14 @@ before enabling the service:
   sudo rkvm-server /etc/rkvm/server.toml --shutdown-after 15
   sudo systemctl enable --now rkvm-server.service
 
-The example uses left Alt plus left Ctrl to switch destinations. Package removal
-does not delete /etc/rkvm, its private key, certificate, or configuration.
+The example uses left Alt plus left Ctrl to switch destinations. For a fixed
+order, set client-id = "win-desktop" and client-id = "laptop" on the respective
+clients. Add this line to /etc/rkvm/server.toml and restart the service.
+
+  client-order = ["win-desktop", "laptop"]
+
+The cycle starts on the server, skips offline clients and appends unlisted
+or older clients after the listed ones. Each online ID must be unique.
+
+Package removal does not delete /etc/rkvm, its private key, certificate, or
+configuration.

@@ -5,7 +5,7 @@ use rkvm_input::key::{Key, KeyEvent};
 use rkvm_input::monitor::Monitor;
 use rkvm_input::rel::RelAxis;
 use rkvm_input::sync::SyncEvent;
-use rkvm_net::auth::{AuthChallenge, AuthResponse, AuthStatus};
+use rkvm_net::auth::{AuthChallenge, AuthResponse, AuthStatus, ClientId};
 use rkvm_net::message::Message;
 use rkvm_net::version::Version;
 use rkvm_net::{Pong, Update};
@@ -20,12 +20,55 @@ use tokio::io::{AsyncWriteExt, BufStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, Receiver, Sender};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time;
 use tokio_rustls::TlsAcceptor;
 use tracing::Instrument;
 
-type ClientEntry = (Sender<Update>, SocketAddr);
+struct ClientEntry {
+    sender: Sender<Update>,
+    addr: SocketAddr,
+    client_id: Option<ClientId>,
+    rank: usize,
+}
+
+struct Registration {
+    addr: SocketAddr,
+    client_id: Option<ClientId>,
+    ready: oneshot::Sender<Option<(VecDeque<Update>, Receiver<Update>)>>,
+}
+
+fn register_client(
+    clients: &mut Slab<ClientEntry>,
+    addr: SocketAddr,
+    client_id: Option<ClientId>,
+    order: &[ClientId],
+) -> Option<Receiver<Update>> {
+    let rank = if let Some(id) = &client_id {
+        if clients
+            .iter()
+            .any(|(_, entry)| entry.client_id.as_ref() == Some(id))
+        {
+            tracing::warn!(%addr, client_id = %id, "Duplicate client ID");
+            return None;
+        }
+        order
+            .iter()
+            .position(|item| item == id)
+            .unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
+    let (sender, receiver) = mpsc::channel(1);
+    let slot = clients.insert(ClientEntry {
+        sender,
+        addr,
+        client_id,
+        rank,
+    });
+    tracing::info!(%addr, idx = slot + 1, client_id = clients[slot].client_id.as_ref().map(tracing::field::display), "Registered client");
+    Some(receiver)
+}
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -43,6 +86,7 @@ pub async fn run(
     password: &str,
     switch_keys: &HashSet<Key>,
     propagate_switch_keys: bool,
+    client_order: &[ClientId],
 ) -> Result<(), Error> {
     let listener = TcpListener::bind(&listen).await.map_err(Error::Network)?;
     tracing::info!("Listening on {}", listen);
@@ -51,12 +95,13 @@ pub async fn run(
     let mut devices = Slab::<Device>::new();
     let mut clients = Slab::<ClientEntry>::new();
     let mut current = 0;
-    let mut previous = 0;
+    let mut previous = None;
     let mut changed = false;
     let mut pressed_keys = HashSet::new();
     let mut held_inputs = HeldInputs::default();
 
     let (events_sender, mut events_receiver) = mpsc::channel(1);
+    let (registrations, mut pending) = mpsc::channel(8);
 
     loop {
         let event = async { events_receiver.recv().await.unwrap() };
@@ -66,8 +111,28 @@ pub async fn run(
                 let (stream, addr) = result.map_err(Error::Network)?;
                 let acceptor = acceptor.clone();
                 let password = password.to_owned();
+                let registrations = registrations.clone();
+                let span = tracing::info_span!("connection", addr = %addr);
+                tokio::spawn(
+                    async move {
+                        tracing::info!("Connected");
 
-                remove_closed_clients(&mut clients, &mut held_inputs, &mut current);
+                        match client(stream, acceptor, &password, addr, registrations).await {
+                            Ok(()) => tracing::info!("Disconnected"),
+                            Err(err) => tracing::error!("Disconnected: {}", err),
+                        }
+                    }
+                    .instrument(span),
+                );
+            }
+            Some(Registration { addr, client_id, ready }) = pending.recv() => {
+                // Take the device snapshot and subscribe to live events in the
+                // same turn, after authentication and before the next input.
+                remove_closed_clients(&mut clients, &mut held_inputs, &mut current, &mut previous);
+                let Some(receiver) = register_client(&mut clients, addr, client_id, client_order) else {
+                    let _ = ready.send(None);
+                    continue;
+                };
 
                 let init_updates = devices
                     .iter()
@@ -85,21 +150,7 @@ pub async fn run(
                     })
                     .collect();
 
-                let (sender, receiver) = mpsc::channel(1);
-                clients.insert((sender, addr));
-
-                let span = tracing::info_span!("connection", addr = %addr);
-                tokio::spawn(
-                    async move {
-                        tracing::info!("Connected");
-
-                        match client(init_updates, receiver, stream, acceptor, &password).await {
-                            Ok(()) => tracing::info!("Disconnected"),
-                            Err(err) => tracing::error!("Disconnected: {}", err),
-                        }
-                    }
-                    .instrument(span),
-                );
+                let _ = ready.send(Some((init_updates, receiver)));
             }
             result = monitor.read() => {
                 let mut interceptor = result.map_err(Error::Input)?;
@@ -114,7 +165,7 @@ pub async fn run(
                 let keys = interceptor.key().collect::<HashSet<_>>();
                 let repeat = interceptor.repeat();
 
-                for (_, (sender, _)) in &clients {
+                for (_, client) in &clients {
                     let update = Update::CreateDevice {
                         id,
                         name: name.clone(),
@@ -128,7 +179,7 @@ pub async fn run(
                         period: repeat.period,
                     };
 
-                    let _ = sender.send(update).await;
+                    let _ = client.sender.send(update).await;
                 }
 
                 let (interceptor_sender, mut interceptor_receiver) = mpsc::channel(32);
@@ -195,7 +246,7 @@ pub async fn run(
                     // the old connection notices EOF. Prune the old sender on
                     // the very next physical event so the shortcut cannot
                     // select a stale destination.
-                    remove_closed_clients(&mut clients, &mut held_inputs, &mut current);
+                    remove_closed_clients(&mut clients, &mut held_inputs, &mut current, &mut previous);
                     let switch_action = match event {
                         Event::Key(key) => update_switch_chord(
                             key,
@@ -215,19 +266,21 @@ pub async fn run(
                         SwitchAction::Activate => {
                             current = next_destination(current, &clients);
 
-                            previous = idx;
+                            previous = Some(idx);
                             if current != idx {
                                 switched_from = Some(idx);
                             }
 
                             if current != 0 {
-                                tracing::info!(idx = %current, addr = %clients[current - 1].1, "Switched client");
+                                let client = &clients[current - 1];
+                                tracing::info!(idx = %current, addr = %client.addr, client_id = client.client_id.as_ref().map(tracing::field::display), "Switched client");
                             } else {
                                 tracing::info!(idx = %current, "Switched client");
                             }
                         }
                         SwitchAction::RoutePrevious => {
-                            idx = previous;
+                            let Some(destination) = previous else { continue };
+                            idx = destination;
                         }
                         SwitchAction::Unrelated | SwitchAction::ForwardCurrent => {}
                     }
@@ -258,8 +311,8 @@ pub async fn run(
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::BrokenPipe => {
-                    for (_, (sender, _)) in &clients {
-                        let _ = sender.send(Update::DestroyDevice { id }).await;
+                    for (_, client) in &clients {
+                        let _ = client.sender.send(Update::DestroyDevice { id }).await;
                     }
                     devices.remove(id);
                     held_inputs.remove_device(id);
@@ -276,25 +329,39 @@ fn remove_closed_clients(
     clients: &mut Slab<ClientEntry>,
     held: &mut HeldInputs,
     current: &mut usize,
+    previous: &mut Option<usize>,
 ) {
-    clients.retain(|id, (client, _)| {
-        if client.is_closed() {
+    clients.retain(|id, client| {
+        if client.sender.is_closed() {
             held.remove_destination(id + 1);
             false
         } else {
             true
         }
     });
-    if *current != 0 && !clients.contains(*current - 1) {
+    let disconnected = |idx: usize| idx != 0 && !clients.contains(idx - 1);
+    if disconnected(*current) {
         *current = 0;
+    }
+    // The next registration may reuse the slot while the switch keys are
+    // still down. Drop the rest of that chord with the departed client.
+    if previous.is_some_and(disconnected) {
+        *previous = None;
     }
 }
 
 fn next_destination(current: usize, clients: &Slab<ClientEntry>) -> usize {
+    // Only the switching order changes. The slot still owns its held inputs
+    // even when an earlier client joins or leaves during a key press.
+    let after = current
+        .checked_sub(1)
+        .map(|slot| (clients[slot].rank, slot));
     clients
         .iter()
-        .map(|(id, _)| id + 1)
-        .find(|destination| *destination > current)
+        .map(|(slot, client)| (client.rank, slot))
+        .filter(|key| Some(*key) > after)
+        .min()
+        .map(|(_, slot)| slot + 1)
         .unwrap_or(0)
 }
 
@@ -428,11 +495,12 @@ async fn forward(
             Err(TrySendError::Full(_)) => return Err(Error::Overflow),
         }
     } else {
-        let Some((sender, _)) = clients.get(destination - 1) else {
+        let Some(client) = clients.get(destination - 1) else {
             return Ok(());
         };
         for event in batch.events {
-            if sender
+            if client
+                .sender
                 .send(Update::Event { id: device, event })
                 .await
                 .is_err()
@@ -458,6 +526,94 @@ mod forwarding_tests {
     use rkvm_input::key::Keyboard;
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::oneshot;
+
+    fn label(name: &str) -> ClientId {
+        ClientId::try_from(name.to_owned()).unwrap()
+    }
+
+    fn legacy_client(sender: Sender<Update>, port: u16) -> ClientEntry {
+        ClientEntry {
+            sender,
+            addr: ([127, 0, 0, 1], port).into(),
+            client_id: None,
+            rank: usize::MAX,
+        }
+    }
+
+    #[test]
+    fn configured_order_survives_reverse_arrival_and_reconnect() {
+        let config: crate::config::Config = toml::from_str(&format!(
+            "{}\nclient-order = [\"win-desktop\", \"laptop\"]",
+            include_str!("../../example/server.toml")
+        ))
+        .unwrap();
+        let order = &config.client_order;
+        let mut clients = Slab::new();
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let _laptop = register_client(&mut clients, addr, Some(label("laptop")), order).unwrap();
+        let laptop = next_destination(0, &clients);
+        assert_eq!(laptop, 1);
+        assert_eq!(next_destination(laptop, &clients), 0);
+
+        let desktop =
+            register_client(&mut clients, addr, Some(label("win-desktop")), order).unwrap();
+        assert_eq!(next_destination(0, &clients), 2);
+        assert_eq!(next_destination(2, &clients), laptop);
+        assert_eq!(next_destination(laptop, &clients), 0);
+
+        drop(desktop);
+        let mut current = 2;
+        remove_closed_clients(
+            &mut clients,
+            &mut HeldInputs::default(),
+            &mut current,
+            &mut None,
+        );
+        assert_eq!(current, 0);
+        assert_eq!(next_destination(0, &clients), laptop);
+        let _legacy = register_client(&mut clients, addr, None, order).unwrap();
+        let other_addr = "127.0.0.2:2".parse().unwrap();
+        let _desktop =
+            register_client(&mut clients, other_addr, Some(label("win-desktop")), order).unwrap();
+        assert_eq!(next_destination(0, &clients), 3);
+        assert_eq!(next_destination(3, &clients), laptop);
+        assert_eq!(next_destination(laptop, &clients), 2);
+        assert_eq!(next_destination(2, &clients), 0);
+    }
+
+    #[test]
+    fn reconnect_during_shortcut_cannot_inherit_repeats_or_key_up() {
+        let mut clients = Slab::new();
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let original = register_client(&mut clients, addr, Some(label("pc")), &[]).unwrap();
+        let mut previous = Some(1);
+        let mut current = 0;
+        drop(original);
+        remove_closed_clients(
+            &mut clients,
+            &mut HeldInputs::default(),
+            &mut current,
+            &mut previous,
+        );
+        let _replacement = register_client(&mut clients, addr, Some(label("laptop")), &[]).unwrap();
+        assert_eq!(next_destination(current, &clients), 1);
+        assert_eq!(previous, None);
+    }
+
+    #[test]
+    fn duplicate_id_cannot_take_an_online_destination() {
+        let mut clients = Slab::new();
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let _first = register_client(&mut clients, addr, Some(label("pc")), &[]).unwrap();
+        assert!(register_client(&mut clients, addr, Some(label("pc")), &[]).is_none());
+        let _second = register_client(&mut clients, addr, None, &[]).unwrap();
+        let _third = register_client(&mut clients, addr, None, &[]).unwrap();
+        assert_eq!(clients.len(), 3);
+        assert_eq!(next_destination(0, &clients), 1);
+        assert_eq!(next_destination(1, &clients), 2);
+        assert_eq!(next_destination(2, &clients), 3);
+        assert_eq!(next_destination(3, &clients), 0);
+    }
 
     #[test]
     fn held_switch_chord_activates_only_once_until_fully_released() {
@@ -543,8 +699,8 @@ mod forwarding_tests {
         let (first_sender, _first_receiver) = mpsc::channel(1);
         let (second_sender, _second_receiver) = mpsc::channel(1);
         let mut clients = Slab::new();
-        let first = clients.insert((first_sender, "127.0.0.1:1".parse().unwrap()));
-        let second = clients.insert((second_sender, "127.0.0.1:2".parse().unwrap()));
+        let first = clients.insert(legacy_client(first_sender, 1));
+        let second = clients.insert(legacy_client(second_sender, 2));
         clients.remove(first);
 
         assert_eq!(next_destination(0, &clients), second + 1);
@@ -556,8 +712,8 @@ mod forwarding_tests {
         let (dead_sender, dead_receiver) = mpsc::channel(1);
         let (live_sender, _live_receiver) = mpsc::channel(1);
         let mut clients = Slab::new();
-        let dead = clients.insert((dead_sender, "127.0.0.1:1".parse().unwrap()));
-        let live = clients.insert((live_sender, "127.0.0.1:2".parse().unwrap()));
+        let dead = clients.insert(legacy_client(dead_sender, 1));
+        let live = clients.insert(legacy_client(live_sender, 2));
         drop(dead_receiver);
 
         let destination = dead + 1;
@@ -571,7 +727,9 @@ mod forwarding_tests {
             },
         );
         let mut current = destination;
-        remove_closed_clients(&mut clients, &mut held, &mut current);
+        let mut previous = Some(0);
+        remove_closed_clients(&mut clients, &mut held, &mut current, &mut previous);
+        assert_eq!(previous, Some(0));
 
         assert!(!clients.contains(dead));
         assert!(clients.contains(live));
@@ -676,7 +834,7 @@ mod forwarding_tests {
     async fn switching_remote_peer_sends_release_without_disconnect() {
         let (sender, mut receiver) = mpsc::channel(8);
         let mut clients = Slab::new();
-        clients.insert((sender, "127.0.0.1:1".parse().unwrap()));
+        clients.insert(legacy_client(sender, 1));
         let devices = Slab::new();
         let mut held = HeldInputs::default();
         let mut current = 1;
@@ -816,20 +974,24 @@ enum ClientError {
     Version { server: Version, client: Version },
     #[error("Invalid password")]
     Auth,
+    #[error("Client ID is already connected")]
+    DuplicateClientId,
     #[error(transparent)]
     Rand(#[from] rand::Error),
 }
 
 async fn client(
-    mut init_updates: VecDeque<Update>,
-    mut receiver: Receiver<Update>,
     stream: TcpStream,
     acceptor: TlsAcceptor,
     password: &str,
+    addr: SocketAddr,
+    registrations: Sender<Registration>,
 ) -> Result<(), ClientError> {
     // Send input events promptly even when the receiver delays its TCP ACK.
     stream.set_nodelay(true)?;
     let stream = rkvm_net::timeout(rkvm_net::TLS_TIMEOUT, acceptor.accept(stream)).await?;
+    let with_client_id =
+        stream.get_ref().1.alpn_protocol() == Some(rkvm_net::version::CLIENT_ID_ALPN);
     tracing::info!("TLS connected");
 
     let mut stream = BufStream::with_capacity(1024, 1024, stream);
@@ -862,9 +1024,32 @@ async fn client(
 
     let response =
         rkvm_net::timeout(rkvm_net::READ_TIMEOUT, AuthResponse::decode(&mut stream)).await?;
-    let status = match response.verify(&challenge, password) {
-        true => AuthStatus::Passed,
-        false => AuthStatus::Failed,
+    let registration = if response.verify(&challenge, password) {
+        let client_id = if with_client_id {
+            Some(rkvm_net::timeout(rkvm_net::READ_TIMEOUT, ClientId::decode(&mut stream)).await?)
+        } else {
+            None
+        };
+        let (ready, result) = oneshot::channel();
+        registrations
+            .send(Registration {
+                addr,
+                client_id,
+                ready,
+            })
+            .await
+            .map_err(|_| io::Error::from(ErrorKind::BrokenPipe))?;
+        result
+            .await
+            .map_err(|_| io::Error::from(ErrorKind::BrokenPipe))?
+            .ok_or(ClientError::DuplicateClientId)
+    } else {
+        Err(ClientError::Auth)
+    };
+    let status = match registration {
+        Ok(_) => AuthStatus::Passed,
+        Err(ClientError::DuplicateClientId) => AuthStatus::DuplicateClientId,
+        Err(_) => AuthStatus::Failed,
     };
 
     rkvm_net::timeout(rkvm_net::WRITE_TIMEOUT, async {
@@ -875,10 +1060,7 @@ async fn client(
     })
     .await?;
 
-    if status == AuthStatus::Failed {
-        return Err(ClientError::Auth);
-    }
-
+    let (mut init_updates, mut receiver) = registration?;
     tracing::info!("Authenticated successfully");
 
     let mut interval = time::interval(rkvm_net::PING_INTERVAL);

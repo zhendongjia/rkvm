@@ -54,8 +54,10 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright rkvm contributors"
 
 Var ServerInput
 Var PasswordInput
+Var ClientIdInput
 Var ServerValue
 Var PasswordValue
+Var ClientIdValue
 
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
@@ -89,7 +91,12 @@ Function ConfigPageCreate
     ${NSD_CreatePassword} 0 58u 100% 13u "$PasswordValue"
     Pop $PasswordInput
 
-    ${NSD_CreateLabel} 0 84u 100% 42u \
+    ${NSD_CreateLabel} 0 78u 100% 12u "Client ID (optional, for fixed switching order):"
+    Pop $0
+    ${NSD_CreateText} 0 92u 100% 13u "$ClientIdValue"
+    Pop $ClientIdInput
+
+    ${NSD_CreateLabel} 0 112u 100% 35u \
         "The server public certificate is embedded in this installer. The optional virtual HID component requires Secure Boot off and TESTSIGNING active before installation."
     Pop $0
 
@@ -99,6 +106,15 @@ FunctionEnd
 Function ConfigPageLeave
     ${NSD_GetText} $ServerInput $ServerValue
     ${NSD_GetText} $PasswordInput $PasswordValue
+    ${NSD_GetText} $ClientIdInput $ClientIdValue
+    StrLen $0 $ClientIdValue
+    StrCpy $2 $ClientIdValue
+    System::Call 'shlwapi::StrSpnW(w r2, w "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") i.r1'
+    ${If} $0 > 64
+    ${OrIf} $0 != $1
+        MessageBox MB_ICONSTOP "Use up to 64 ASCII letters, digits, dots, underscores or hyphens for the client ID."
+        Abort
+    ${EndIf}
     ${If} $ServerValue == ""
         MessageBox MB_ICONSTOP "Enter an rkvm server endpoint."
         Abort
@@ -123,8 +139,10 @@ Section "Client service (required)" SecClient
     File /oname=install-client.ps1 "${INSTALL_CLIENT_SCRIPT}"
 
     System::Call 'Kernel32::SetEnvironmentVariableW(w "RKVM_SETUP_PASSWORD", w "$PasswordValue") i.r0'
+    System::Call 'Kernel32::SetEnvironmentVariableW(w "RKVM_SETUP_CLIENT_ID", w "$ClientIdValue") i.r1'
     ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File "$INSTDIR\install-client.ps1" -InstallDirectory "$INSTDIR" -ClientSource "$INSTDIR\.staging\rkvm-client.exe" -Server "$ServerValue" -CertificateSource "$INSTDIR\.staging\certificate.pem"' $0
     System::Call 'Kernel32::SetEnvironmentVariableW(w "RKVM_SETUP_PASSWORD", p 0) i.r1'
+    System::Call 'Kernel32::SetEnvironmentVariableW(w "RKVM_SETUP_CLIENT_ID", p 0) i.r1'
     ${If} $0 != 0
         MessageBox MB_ICONSTOP "Could not install the rkvm client service (exit code $0)."
         Abort
@@ -184,6 +202,7 @@ Function .onInit
     SetShellVarContext all
     StrCpy $ServerValue "${DEFAULT_SERVER}"
     ReadEnvStr $PasswordValue "RKVM_SETUP_PASSWORD"
+    ReadEnvStr $ClientIdValue "RKVM_SETUP_CLIENT_ID"
     ${GetParameters} $R0
     ClearErrors
     ${GetOptions} $R0 "/PASSWORD_FILE=" $R1

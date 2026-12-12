@@ -3,9 +3,38 @@ use rand::rngs::OsRng;
 use rand::{Error, Rng};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::fmt;
 use tokio::task;
 
 type ChallengeHmac = Hmac<Sha256>;
+
+/// A routing label chosen by a client sharing the server password.
+#[derive(Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub struct ClientId(String);
+
+impl TryFrom<String> for ClientId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !(1..=64).contains(&value.len())
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(
+                "client ID must be 1-64 ASCII letters, digits, dots, underscores or hyphens",
+            );
+        }
+        Ok(Self(value))
+    }
+}
+
+impl fmt::Display for ClientId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AuthChallenge([u8; 32]);
@@ -50,4 +79,5 @@ impl AuthResponse {
 pub enum AuthStatus {
     Passed,
     Failed,
+    DuplicateClientId,
 }

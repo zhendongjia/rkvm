@@ -126,14 +126,13 @@ pub enum Error {
     Version { server: Version, client: Version },
     #[error("Invalid password")]
     Auth,
+    #[error("Client ID is already connected")]
+    DuplicateClientId,
 }
 
-pub async fn run(
-    hostname: &ServerName,
-    port: u16,
-    connector: TlsConnector,
-    password: &str,
-) -> Result<(), Error> {
+pub async fn run(config: &crate::config::Config, connector: TlsConnector) -> Result<(), Error> {
+    let hostname = &config.server.hostname;
+    let port = config.server.port;
     // Intentionally don't impose any timeout for TCP connect.
     let stream = match hostname {
         ServerName::DnsName(name) => TcpStream::connect(&(name.as_ref(), port)).await,
@@ -152,6 +151,14 @@ pub async fn run(
     .map_err(Error::Network)?;
 
     tracing::info!("TLS connected");
+
+    let client_id = config
+        .client_id
+        .as_ref()
+        .filter(|_| stream.get_ref().1.alpn_protocol() == Some(rkvm_net::version::CLIENT_ID_ALPN));
+    if config.client_id.is_some() && client_id.is_none() {
+        tracing::warn!("Server does not support client IDs, connecting without one");
+    }
 
     let mut stream = BufStream::with_capacity(1024, 1024, stream);
 
@@ -179,10 +186,13 @@ pub async fn run(
         .await
         .map_err(Error::Network)?;
 
-    let response = challenge.respond(password);
+    let response = challenge.respond(&config.password);
 
     rkvm_net::timeout(rkvm_net::WRITE_TIMEOUT, async {
         response.encode(&mut stream).await?;
+        if let Some(id) = client_id {
+            id.encode(&mut stream).await?;
+        }
         stream.flush().await?;
 
         Ok(())
@@ -197,6 +207,7 @@ pub async fn run(
     match status {
         AuthStatus::Passed => {}
         AuthStatus::Failed => return Err(Error::Auth),
+        AuthStatus::DuplicateClientId => return Err(Error::DuplicateClientId),
     }
 
     tracing::info!("Authenticated successfully");

@@ -76,4 +76,24 @@ mod test {
 
         assert!(!data.is_empty());
     }
+
+    #[tokio::test]
+    async fn client_id_frame_validates_peer_input_and_leaves_the_next_frame_intact() {
+        use super::auth::ClientId;
+        let mut data = Vec::new();
+        let id = ClientId::try_from("Work-PC.2".to_owned()).unwrap();
+        id.encode(&mut data).await.unwrap();
+        Pong.encode(&mut data).await.unwrap();
+        let mut stream = data.as_slice();
+        assert_eq!(ClientId::decode(&mut stream).await.unwrap(), id);
+        Pong::decode(&mut stream).await.unwrap();
+        assert!(stream.is_empty());
+
+        for invalid in ["two words".to_string(), "x".repeat(65)] {
+            data.clear();
+            invalid.encode(&mut data).await.unwrap();
+            let err = ClientId::decode(&mut data.as_slice()).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+    }
 }
