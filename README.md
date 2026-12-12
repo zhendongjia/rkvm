@@ -1,8 +1,8 @@
 # rkvm
 [![rkvm](https://img.shields.io/aur/version/rkvm)](https://aur.archlinux.org/packages/rkvm)
 
-rkvm is a tool for sharing keyboard and mouse across Linux machines and
-Windows clients.
+rkvm shares a Linux machine's keyboard and mouse with Linux, Windows and
+Apple silicon macOS clients.
 It is based on a client/server architecture, where server is the machine controlling mouse and keyboard and relays events (mouse move, key presses, ...) to clients.
 
 Switching between different clients is done by a configurable keyboard shortcut.
@@ -13,6 +13,9 @@ Switching between different clients is done by a configurable keyboard shortcut.
 - Low overhead
 
 ## Requirements
+- Apple silicon Mac: see the [ARM64 client setup](packaging/macos/README.md)
+  for the desktop agent and optional experimental login-window mode. It
+  requires macOS permission to post input and cannot run at FileVault preboot.
 - Linux server: the uinput Linux kernel module, enabled by default in most distros. You can confirm that it's enabled in your distro by checking that `/dev/uinput` exists.
 - Linux server: libevdev development files (`sudo apt install libevdev-dev` on Debian/Ubuntu)
 - Linux server: Clang/LLVM (`sudo apt install clang` on Debian/Ubuntu)

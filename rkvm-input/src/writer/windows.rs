@@ -1,18 +1,12 @@
-use crate::abs::{AbsAxis, AbsInfo};
-use crate::event::Event;
 use crate::key::{Button, Key, Keyboard as KeyboardKey};
 use crate::rel::RelAxis;
 
-use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::io::{Error, ErrorKind};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
 use winapi::um::winuser::{self, INPUT, KEYBDINPUT, MOUSEINPUT};
 
-mod state;
-use state::{Device, InputSink, RepeatConfig, SharedInput};
+use super::desktop::InputSink;
 
 const WHEEL_DELTA: i32 = 120;
 const VIRTUAL_HID_PATH: &str = r"\\.\RkvmVirtualHid";
@@ -22,7 +16,7 @@ const CONSUMER_REPORT_ID: u8 = 3;
 const SYSTEM_REPORT_ID: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum NativeKey {
+pub(super) enum NativeKey {
     SystemPower,
     Keyboard {
         scan_code: u16,
@@ -36,7 +30,7 @@ enum NativeKey {
     Mouse(Button),
 }
 
-fn native_key(key: Key) -> Option<NativeKey> {
+pub(super) fn native_key(key: Key) -> Option<NativeKey> {
     match key {
         Key::Key(KeyboardKey::Power) => Some(NativeKey::SystemPower),
         Key::Key(key) => {
@@ -68,7 +62,7 @@ fn native_key(key: Key) -> Option<NativeKey> {
     }
 }
 
-fn repeatable(key: Key) -> bool {
+pub(super) fn repeatable(key: Key) -> bool {
     use KeyboardKey::*;
     match key {
         Key::Button(_) => false,
@@ -82,12 +76,12 @@ fn repeatable(key: Key) -> bool {
     }
 }
 
-struct WindowsSink {
+pub(super) struct WindowsSink {
     virtual_hid: Option<VirtualHid>,
 }
 
 impl WindowsSink {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         match VirtualHid::open() {
             Ok(virtual_hid) => {
                 tracing::info!(path = VIRTUAL_HID_PATH, "Using the rkvm virtual HID driver");
@@ -294,36 +288,6 @@ fn mouse_report(buttons: u8, delta: Option<(usize, i8)>) -> [u8; 6] {
     report
 }
 
-static SHARED_INPUT: OnceLock<Arc<Mutex<SharedInput<WindowsSink>>>> = OnceLock::new();
-
-/// A Windows input writer.
-///
-/// Windows does not expose a uinput equivalent, so events are injected into
-/// the current interactive desktop with SendInput.
-pub struct Writer(Device<WindowsSink>);
-
-impl Writer {
-    pub fn builder() -> Result<WriterBuilder, Error> {
-        Ok(WriterBuilder {
-            repeat: RepeatConfig::default(),
-        })
-    }
-
-    pub async fn write(&mut self, event: &Event) -> Result<(), Error> {
-        self.0.write(event, Instant::now())
-    }
-
-    /// The client services this deadline in its receive loop; no detached
-    /// background task can inject another down after the writer is dropped.
-    pub fn next_repeat(&self) -> Option<Instant> {
-        self.0.next_repeat()
-    }
-
-    pub fn repeat(&mut self, now: Instant) -> Result<(), Error> {
-        self.0.repeat(now)
-    }
-}
-
 fn relative_input(axis: RelAxis, value: i32) -> Option<INPUT> {
     let (dx, dy, mouse_data, flags) = match axis {
         RelAxis::X => (value, 0, 0, winuser::MOUSEEVENTF_MOVE),
@@ -494,56 +458,6 @@ fn write_raw(inputs: &mut [INPUT]) -> Result<(), Error> {
         "Windows accepted {written} of {} input events",
         inputs.len()
     )))
-}
-
-pub struct WriterBuilder {
-    repeat: RepeatConfig,
-}
-
-impl WriterBuilder {
-    pub fn name(self, _name: &CStr) -> Self {
-        self
-    }
-
-    pub fn vendor(self, _value: u16) -> Self {
-        self
-    }
-
-    pub fn product(self, _value: u16) -> Self {
-        self
-    }
-
-    pub fn version(self, _value: u16) -> Self {
-        self
-    }
-
-    pub fn rel<T: IntoIterator<Item = RelAxis>>(self, _items: T) -> Result<Self, Error> {
-        Ok(self)
-    }
-
-    pub fn abs<T: IntoIterator<Item = (AbsAxis, AbsInfo)>>(self, _items: T) -> Result<Self, Error> {
-        Ok(self)
-    }
-
-    pub fn key<T: IntoIterator<Item = Key>>(self, _items: T) -> Result<Self, Error> {
-        Ok(self)
-    }
-
-    pub fn delay(mut self, value: Option<i32>) -> Result<Self, Error> {
-        self.repeat.delay(value)?;
-        Ok(self)
-    }
-
-    pub fn period(mut self, value: Option<i32>) -> Result<Self, Error> {
-        self.repeat.period(value)?;
-        Ok(self)
-    }
-
-    pub async fn build(self) -> Result<Writer, Error> {
-        let shared =
-            SHARED_INPUT.get_or_init(|| Arc::new(Mutex::new(SharedInput::new(WindowsSink::new()))));
-        Ok(Writer(Device::new(shared.clone(), self.repeat)))
-    }
 }
 
 fn scan_code(key: KeyboardKey) -> Option<(u16, bool)> {

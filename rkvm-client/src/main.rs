@@ -37,8 +37,13 @@ struct Args {
     #[clap(long, hide = true, requires = "desktop_agent")]
     log_file: Option<PathBuf>,
 
+    #[cfg(not(target_os = "macos"))]
     #[clap(help = "Path to configuration file")]
     config_path: PathBuf,
+
+    #[cfg(target_os = "macos")]
+    #[clap(help = "Path to configuration file. Omit to request input permission and exit.")]
+    config_path: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -90,7 +95,20 @@ fn configure_tracing(log_file: Option<&Path>) -> io::Result<()> {
 }
 
 async fn run_client(args: Args) -> ExitCode {
-    let config = match fs::read_to_string(&args.config_path).await {
+    #[cfg(target_os = "macos")]
+    let Some(config_path) = args.config_path.as_ref() else {
+        // Opening the application interactively is the only code path that
+        // requests permission. Background agents must never prompt.
+        return if rkvm_input::writer::post_event_access(true) {
+            ExitCode::SUCCESS
+        } else {
+            tracing::error!("Allow rkvm in System Settings > Privacy & Security > Accessibility");
+            ExitCode::FAILURE
+        };
+    };
+    #[cfg(not(target_os = "macos"))]
+    let config_path = &args.config_path;
+    let config = match fs::read_to_string(config_path).await {
         Ok(config) => config,
         Err(err) => {
             tracing::error!("Error reading config: {}", err);
@@ -152,5 +170,14 @@ async fn shutdown_signal(stop_event: Option<String>) -> io::Result<()> {
     }
 
     let _ = stop_event;
+    #[cfg(target_os = "macos")]
+    {
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     signal::ctrl_c().await
 }

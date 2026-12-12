@@ -91,24 +91,28 @@ impl InputErrorReporter {
 
 impl Repeater for Writers {
     fn deadline(&self) -> Option<Instant> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.devices.values().filter_map(Writer::next_repeat).min()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             None
         }
     }
 
     fn repeat(&mut self, now: Instant) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        for writer in self.devices.values_mut() {
+            writer.repeat(now)?;
+        }
         #[cfg(target_os = "windows")]
         for (id, writer) in &mut self.devices {
             if let Err(err) = writer.repeat(now) {
                 self.errors.report(*id, "repeat", &err);
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             let _ = now;
         }
@@ -130,7 +134,21 @@ pub enum Error {
     DuplicateClientId,
 }
 
+#[cfg(target_os = "macos")]
+fn require_post_access() -> Result<(), Error> {
+    if !rkvm_input::writer::post_event_access(false) {
+        return Err(Error::Input(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "macOS has not granted rkvm permission to post events in this session",
+        )));
+    }
+    Ok(())
+}
+
 pub async fn run(config: &crate::config::Config, connector: TlsConnector) -> Result<(), Error> {
+    // Do not occupy a switching slot when macOS denies event posting.
+    #[cfg(target_os = "macos")]
+    require_post_access()?;
     let hostname = &config.server.hostname;
     let port = config.server.port;
     // Intentionally don't impose any timeout for TCP connect.
@@ -293,6 +311,8 @@ pub async fn run(config: &crate::config::Config, connector: TlsConnector) -> Res
                 tracing::trace!(id = %id, "Wrote an event to device");
             }
             Update::Ping => {
+                #[cfg(target_os = "macos")]
+                require_post_access()?;
                 let duration = start.elapsed();
                 tracing::debug!(duration = ?duration, "Received ping");
 

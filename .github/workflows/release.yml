@@ -6,6 +6,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  macos:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+    - uses: actions/checkout@v4
+    - name: Test on Apple silicon
+      run: |
+        test "$(uname -m)" = arm64
+        cargo test --locked --workspace
+    - name: Build and verify the ARM64 client and installer
+      run: bash packaging/macos/build.sh
+    - uses: actions/upload-artifact@v4
+      with:
+        name: rkvm-macos-arm64
+        path: |
+          dist/rkvm-macos-arm64.tar.gz
+          dist/rkvm-macos-arm64.tar.gz.sha256
+        if-no-files-found: error
+
   windows:
     runs-on: windows-latest
 

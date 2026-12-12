@@ -1,16 +1,22 @@
-use super::{native_key, repeatable, NativeKey};
+#[cfg(target_os = "macos")]
+use super::macos::{native_key, repeatable, MacSink as PlatformSink, NativeKey};
+#[cfg(target_os = "windows")]
+use super::windows::{native_key, repeatable, NativeKey, WindowsSink as PlatformSink};
+use crate::abs::{AbsAxis, AbsInfo};
 use crate::event::Event;
 use crate::key::{Key, KeyEvent};
 use crate::rel::{RelAxis, RelEvent};
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::io::{Error, ErrorKind};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 // Missing EV_REP metadata uses conservative defaults. Explicit zero disables
 // repeat, just as it does for a Linux input device.
 #[derive(Clone, Copy)]
-pub(super) struct RepeatConfig {
+struct RepeatConfig {
     delay: Duration,
     period: Duration,
 }
@@ -25,14 +31,14 @@ impl Default for RepeatConfig {
 }
 
 impl RepeatConfig {
-    pub(super) fn delay(&mut self, value: Option<i32>) -> Result<(), Error> {
+    fn delay(&mut self, value: Option<i32>) -> Result<(), Error> {
         if let Some(value) = value {
             self.delay = milliseconds(value)?;
         }
         Ok(())
     }
 
-    pub(super) fn period(&mut self, value: Option<i32>) -> Result<(), Error> {
+    fn period(&mut self, value: Option<i32>) -> Result<(), Error> {
         if let Some(value) = value {
             self.period = milliseconds(value)?;
         }
@@ -50,24 +56,30 @@ fn milliseconds(value: i32) -> Result<Duration, Error> {
     Ok(Duration::from_millis(value))
 }
 
-// Tests implement this sink without calling SendInput or touching the desktop.
+// Tests record events without touching the desktop.
 pub(super) trait InputSink {
     fn key(&mut self, key: NativeKey, down: bool) -> Result<(), Error>;
     fn relative(&mut self, axis: RelAxis, value: i32) -> Result<(), Error>;
+    fn repeat_key(&mut self, key: NativeKey) -> Result<(), Error> {
+        self.key(key, true)
+    }
+    fn sync(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
     fn lock_workstation(&mut self) -> bool {
         false
     }
 }
 
-pub(super) struct SharedInput<S> {
+struct SharedInput<S> {
     sink: S,
-    // Windows has one logical keyboard/mouse state across all remote devices.
-    // Refcounts also cover different evdev names for the same Windows key.
+    // One logical desktop across devices, including aliases for the same key.
     owners: HashMap<NativeKey, usize>,
 }
 
 impl<S: InputSink> SharedInput<S> {
-    pub(super) fn new(sink: S) -> Self {
+    fn new(sink: S) -> Self {
         Self {
             sink,
             owners: HashMap::new(),
@@ -99,6 +111,7 @@ impl<S: InputSink> SharedInput<S> {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn try_lock_workstation(&mut self) -> Result<bool, Error> {
         let meta_keys = [
             native_key(Key::Key(crate::key::Keyboard::LeftMeta))
@@ -149,34 +162,38 @@ struct Repeat {
     deadline: Instant,
 }
 
-pub(super) struct Device<S: InputSink> {
+struct Device<S: InputSink> {
     shared: Arc<Mutex<SharedInput<S>>>,
     held: Vec<(Key, NativeKey)>,
+    #[cfg(target_os = "windows")]
     suppressed: Vec<Key>,
     config: RepeatConfig,
     repeat: Option<Repeat>,
 }
 
 impl<S: InputSink> Device<S> {
-    pub(super) fn new(shared: Arc<Mutex<SharedInput<S>>>, config: RepeatConfig) -> Self {
+    fn new(shared: Arc<Mutex<SharedInput<S>>>, config: RepeatConfig) -> Self {
         Self {
             shared,
             held: Vec::new(),
+            #[cfg(target_os = "windows")]
             suppressed: Vec::new(),
             config,
             repeat: None,
         }
     }
 
-    pub(super) fn write(&mut self, event: &Event, now: Instant) -> Result<(), Error> {
+    fn write(&mut self, event: &Event, now: Instant) -> Result<(), Error> {
         match *event {
             Event::Key(KeyEvent { key, down }) => self.key(key, down, now),
             Event::Rel(RelEvent { axis, value }) => lock(&self.shared).sink.relative(axis, value),
+            Event::Sync(crate::sync::SyncEvent::All) => lock(&self.shared).sink.sync(),
             Event::Abs(_) | Event::Sync(_) => Ok(()),
         }
     }
 
     fn key(&mut self, key: Key, down: bool, now: Instant) -> Result<(), Error> {
+        #[cfg(target_os = "windows")]
         if let Some(index) = self
             .suppressed
             .iter()
@@ -193,6 +210,7 @@ impl<S: InputSink> Device<S> {
             None => return Ok(()),
         };
         let held = self.held.iter().position(|(source, _)| *source == key);
+        #[cfg(target_os = "windows")]
         if down
             && held.is_none()
             && key == Key::Key(crate::key::Keyboard::L)
@@ -228,14 +246,14 @@ impl<S: InputSink> Device<S> {
         Ok(())
     }
 
-    pub(super) fn next_repeat(&self) -> Option<Instant> {
+    fn next_repeat(&self) -> Option<Instant> {
         self.repeat.as_ref().map(|repeat| repeat.deadline)
     }
 
-    pub(super) fn repeat(&mut self, now: Instant) -> Result<(), Error> {
+    fn repeat(&mut self, now: Instant) -> Result<(), Error> {
         if let Some(repeat) = self.repeat.as_mut() {
             if now >= repeat.deadline {
-                lock(&self.shared).sink.key(repeat.native, true)?;
+                lock(&self.shared).sink.repeat_key(repeat.native)?;
                 // Skip missed ticks, rather than flooding the desktop after
                 // the process was stalled or the computer resumed from sleep.
                 repeat.deadline = now + self.config.period;
@@ -253,12 +271,88 @@ impl<S: InputSink> Drop for Device<S> {
         let mut shared = lock(&self.shared);
         for (_, native) in self.held.drain(..).rev() {
             if let Err(err) = shared.release(native) {
-                // Continue releasing the other keys even when Windows rejects
+                // Continue releasing the other keys even when the OS rejects
                 // one event. Do not leave stale ownership in the next session.
                 shared.forget(native);
                 tracing::warn!("Could not release remote input {:?}: {}", native, err);
             }
         }
+    }
+}
+
+static SHARED_INPUT: OnceLock<Arc<Mutex<SharedInput<PlatformSink>>>> = OnceLock::new();
+
+pub struct Writer(Device<PlatformSink>);
+
+impl Writer {
+    pub fn builder() -> Result<WriterBuilder, Error> {
+        Ok(WriterBuilder {
+            repeat: RepeatConfig::default(),
+        })
+    }
+
+    pub async fn write(&mut self, event: &Event) -> Result<(), Error> {
+        self.0.write(event, Instant::now())
+    }
+
+    /// The client services this deadline in its receive loop; no detached
+    /// background task can inject another down after the writer is dropped.
+    pub fn next_repeat(&self) -> Option<Instant> {
+        self.0.next_repeat()
+    }
+
+    pub fn repeat(&mut self, now: Instant) -> Result<(), Error> {
+        self.0.repeat(now)
+    }
+}
+
+pub struct WriterBuilder {
+    repeat: RepeatConfig,
+}
+
+impl WriterBuilder {
+    pub fn name(self, _name: &CStr) -> Self {
+        self
+    }
+
+    pub fn vendor(self, _value: u16) -> Self {
+        self
+    }
+
+    pub fn product(self, _value: u16) -> Self {
+        self
+    }
+
+    pub fn version(self, _value: u16) -> Self {
+        self
+    }
+
+    pub fn rel<T: IntoIterator<Item = RelAxis>>(self, _items: T) -> Result<Self, Error> {
+        Ok(self)
+    }
+
+    pub fn abs<T: IntoIterator<Item = (AbsAxis, AbsInfo)>>(self, _items: T) -> Result<Self, Error> {
+        Ok(self)
+    }
+
+    pub fn key<T: IntoIterator<Item = Key>>(self, _items: T) -> Result<Self, Error> {
+        Ok(self)
+    }
+
+    pub fn delay(mut self, value: Option<i32>) -> Result<Self, Error> {
+        self.repeat.delay(value)?;
+        Ok(self)
+    }
+
+    pub fn period(mut self, value: Option<i32>) -> Result<Self, Error> {
+        self.repeat.period(value)?;
+        Ok(self)
+    }
+
+    pub async fn build(self) -> Result<Writer, Error> {
+        let shared = SHARED_INPUT
+            .get_or_init(|| Arc::new(Mutex::new(SharedInput::new(PlatformSink::new()))));
+        Ok(Writer(Device::new(shared.clone(), self.repeat)))
     }
 }
 
@@ -273,7 +367,9 @@ mod tests {
     struct RecordingSink {
         events: Vec<(NativeKey, bool)>,
         fail_next: bool,
+        #[cfg(target_os = "windows")]
         lock_requests: usize,
+        #[cfg(target_os = "windows")]
         lock_succeeds: bool,
     }
 
@@ -293,6 +389,7 @@ mod tests {
             Ok(())
         }
 
+        #[cfg(target_os = "windows")]
         fn lock_workstation(&mut self) -> bool {
             self.lock_requests += 1;
             self.lock_succeeds
@@ -322,6 +419,7 @@ mod tests {
         native_key(Key::Key(key)).unwrap()
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn power_is_forwarded_once_without_repeat_and_released_on_disconnect() {
         let (mut device, shared) = setup();
@@ -546,6 +644,7 @@ mod tests {
         assert!(lock(&shared).owners.is_empty());
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn win_l_uses_system_lock_and_neutralizes_the_injected_meta_key() {
         let (mut device, shared) = setup();
@@ -574,6 +673,7 @@ mod tests {
         assert!(shared.owners.is_empty());
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn failed_system_lock_restores_meta_and_forwards_l_normally() {
         let (mut device, shared) = setup();

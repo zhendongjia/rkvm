@@ -111,7 +111,7 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn main() -> ExitCode {
     eprintln!("rkvm-server is only supported on Linux");
     ExitCode::FAILURE
