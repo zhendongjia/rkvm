@@ -53,6 +53,11 @@ and scrolling report local user activity to macOS so a sleeping display can
 wake. Heartbeats, synthetic repeats and key releases do not keep it awake.
 This does not wake a fully sleeping computer or unlock the session.
 
+Pointer moves, drags, clicks and wheel events use the active display bounds,
+including displays to the left of or above the main one. To check edge
+handling, move past an edge, reverse slightly, and scroll over a window.
+The pointer should return immediately and the window should receive scrolling.
+
 Keep a local keyboard available for the first test. Check typing, Command
 shortcuts (Meta/Windows key), Option (Alt), repeat, movement, drag and scroll
 in an unlocked session first. Try switching away with a held key. Absolute

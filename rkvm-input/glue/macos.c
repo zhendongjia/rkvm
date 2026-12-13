@@ -1,6 +1,7 @@
 // Keep the Core Graphics ABI and event field constants in the Apple SDK.
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -40,39 +41,91 @@ bool rkvm_keyboard(uint16_t code, bool down, bool repeat, uint64_t flags) {
     return post(event, flags, down && !repeat);
 }
 
-bool rkvm_scroll(int32_t vertical, int32_t horizontal, uint64_t flags) {
-    return post(CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitLine,
-                                               2, vertical, horizontal, 0), flags,
-                vertical != 0 || horizontal != 0);
+// Quartz accepts arbitrary global coordinates. WindowServer can draw the
+// pointer at an edge while CGEventGetLocation still returns the off-screen
+// position, including on subsequent scroll events. Work in display points.
+enum { max_displays = 32 };
+typedef struct {
+    CGRect bounds[max_displays];
+    uint32_t count;
+} DisplayLayout;
+
+static void active_layout(DisplayLayout *layout) {
+    CGDirectDisplayID ids[max_displays];
+    uint32_t count = 0;
+    layout->count = 0;
+    if (CGGetActiveDisplayList(max_displays, ids, &count) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < count; ++i) {
+            CGRect bounds = CGDisplayBounds(ids[i]);
+            if (!CGRectIsEmpty(bounds)) layout->bounds[layout->count++] = bounds;
+        }
+    }
+    if (!layout->count) {
+        CGRect main = CGDisplayBounds(CGMainDisplayID());
+        if (!CGRectIsEmpty(main)) layout->bounds[layout->count++] = main;
+    }
 }
 
-static bool cursor(CGPoint *point) {
+static CGPoint on_screen(const DisplayLayout *layout, CGPoint p) {
+    // While the display system is unavailable, preserve Quartz's own
+    // location rather than redirecting an unrelated click to the origin.
+    CGPoint nearest = p;
+    double best = INFINITY;
+    for (uint32_t i = 0; i < layout->count; ++i) {
+        CGRect r = layout->bounds[i];
+        if (CGRectContainsPoint(r, p)) return p;
+        CGPoint q = CGPointMake(fmax(CGRectGetMinX(r), fmin(p.x, CGRectGetMaxX(r) - 1)),
+                                fmax(CGRectGetMinY(r), fmin(p.y, CGRectGetMaxY(r) - 1)));
+        double dx = p.x - q.x, dy = p.y - q.y;
+        double distance = dx * dx + dy * dy;
+        if (distance < best) {
+            nearest = q;
+            best = distance;
+        }
+    }
+    return nearest;
+}
+
+bool rkvm_scroll(int32_t vertical, int32_t horizontal, uint64_t flags) {
+    CGEventRef event = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitLine,
+                                                     2, vertical, horizontal, 0);
+    if (!event) return false;
+    DisplayLayout layout;
+    active_layout(&layout);
+    CGEventSetLocation(event, on_screen(&layout, CGEventGetLocation(event)));
+    return post(event, flags, vertical != 0 || horizontal != 0);
+}
+
+static bool cursor(DisplayLayout *layout, CGPoint *point) {
     CGEventRef snapshot = CGEventCreate(NULL);
     if (!snapshot) return false;
-    *point = CGEventGetLocation(snapshot);
+    active_layout(layout);
+    *point = on_screen(layout, CGEventGetLocation(snapshot));
     CFRelease(snapshot);
     return true;
 }
 
 bool rkvm_motion(int32_t x, int32_t y, int32_t drag, uint64_t flags) {
-    CGPoint p;
-    if (!cursor(&p)) return false;
-    p.x += x;
-    p.y += y;
+    DisplayLayout layout;
+    CGPoint start;
+    if (!cursor(&layout, &start)) return false;
+    // Repair a stale origin first so even a one-point move back works.
+    CGPoint p = on_screen(&layout, CGPointMake(start.x + x, start.y + y));
     CGEventType type = kCGEventMouseMoved;
     if (drag == 0) type = kCGEventLeftMouseDragged;
     else if (drag == 1) type = kCGEventRightMouseDragged;
     else if (drag >= 2) type = kCGEventOtherMouseDragged;
     CGEventRef event = CGEventCreateMouseEvent(NULL, type, p, drag < 0 ? 0 : drag);
     if (!event) return false;
-    CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, x);
-    CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, y);
+    CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, llround(p.x - start.x));
+    CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, llround(p.y - start.y));
     return post(event, flags, x != 0 || y != 0);
 }
 
 bool rkvm_button(uint8_t button, bool down, uint64_t flags) {
+    DisplayLayout layout;
     CGPoint p;
-    if (!cursor(&p)) return false;
+    if (!cursor(&layout, &p)) return false;
     CGEventType type;
     if (button == 0) type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
     else if (button == 1) type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
