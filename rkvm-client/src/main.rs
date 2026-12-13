@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod keymap;
 mod output;
 mod tls;
 mod uinput;
@@ -25,6 +26,9 @@ use tracing_subscriber::prelude::*;
 #[derive(Parser)]
 #[structopt(name = "rkvm-client", about = "The rkvm client application")]
 struct Args {
+    #[clap(long, help = "Validate a keymap.json instead of starting the client")]
+    check_keymap: bool,
+
     #[cfg(target_os = "windows")]
     #[clap(long, hide = true, conflicts_with = "desktop_agent")]
     service: bool,
@@ -54,6 +58,25 @@ struct Args {
 async fn main() -> ExitCode {
     let args = Args::parse();
 
+    if args.check_keymap {
+        #[cfg(target_os = "macos")]
+        let Some(path) = args.config_path.as_ref() else {
+            eprintln!("Expected a keymap.json path");
+            return ExitCode::FAILURE;
+        };
+        #[cfg(not(target_os = "macos"))]
+        let path = &args.config_path;
+        return match keymap::read(path).await {
+            Ok(_) => {
+                println!("Keymap OK");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Invalid keymap: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     #[cfg(target_os = "windows")]
     if args.service {
         return match windows_service::run(args.config_path.clone()) {
@@ -168,8 +191,13 @@ async fn run<T: output::Output>(
     args: &Args,
     config: &Config,
     connector: Option<tokio_rustls::TlsConnector>,
-    mut output: T,
+    output: T,
 ) -> ExitCode {
+    #[cfg(target_os = "macos")]
+    let path = args.config_path.as_ref().expect("client configuration");
+    #[cfg(not(target_os = "macos"))]
+    let path = &args.config_path;
+    let mut output = keymap::Mapped::new(output, keymap::load(path).await);
     tokio::select! {
         result = client::run(config, connector, &mut output) => {
             if let Err(err) = result {

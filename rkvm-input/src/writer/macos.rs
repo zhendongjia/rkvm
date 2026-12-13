@@ -198,9 +198,9 @@ fn scroll(axis: RelAxis, value: i32) -> Option<(i32, i32)> {
 }
 
 #[cfg(target_os = "macos")]
-pub use quartz::post_event_access;
-#[cfg(target_os = "macos")]
 pub(super) use quartz::MacSink;
+#[cfg(target_os = "macos")]
+pub use quartz::{next_input_source, post_event_access};
 
 #[cfg(target_os = "macos")]
 mod quartz {
@@ -209,6 +209,7 @@ mod quartz {
     use std::io::{self, Error};
 
     extern "C" {
+        fn rkvm_next_input_source() -> bool;
         fn rkvm_post_access(request: bool) -> bool;
         fn rkvm_keyboard(code: u16, down: bool, repeat: bool, flags: u64) -> bool;
         fn rkvm_button(button: u8, down: bool, flags: u64) -> bool;
@@ -218,6 +219,10 @@ mod quartz {
 
     pub fn post_event_access(request: bool) -> bool {
         unsafe { rkvm_post_access(request) }
+    }
+
+    pub fn next_input_source() -> bool {
+        unsafe { rkvm_next_input_source() }
     }
 
     fn posted(ok: bool) -> io::Result<()> {

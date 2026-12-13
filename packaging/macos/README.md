@@ -31,6 +31,21 @@ the package, follow your Mac administrator's approved installation process.
    both IDs. With the example shortcut, press and release left Ctrl and
    left Alt to cycle from Linux to Windows to Mac and back to Linux.
 
+## Keymap editor
+
+Open **rkvm Keymap.app** in the extracted folder or copy it to your
+Applications folder. It edits only `~/Library/Application Support/rkvm/keymap.json`
+for the signed-in desktop. The optional login-window agent uses a separate
+configuration. Saving validates with the local client in `~/Applications/rkvm.app`
+or the installed system client, then replaces the table atomically.
+
+On an empty table choose **左 Shift 单击切换输入法 · Mac**, then **保存并应用**.
+With ABC and Pinyin enabled, a short tap now switches between the two.
+The default cutoff is 220 ms. Shift plus another key continues to work
+immediately. Turn a rule off or delete it and save to restore normal input.
+No system keyboard shortcut or extra Accessibility approval for the editor
+is needed. The client must be a version with `--check-keymap` support.
+
 ## What to check on the Mac
 
 While the Mac is running, new keyboard presses, mouse movements, clicks

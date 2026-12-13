@@ -42,6 +42,8 @@ if grep -Eq 'LaunchAgents/|client\.toml|\.pem$' "$stage/files"; then
 fi
 install -m 755 "$source_dir/setup.command" "$bundle/setup.command"
 install -m 755 "$source_dir/sign-app.sh" "$bundle/sign-app.sh"
+bash "$source_dir/build-editor.sh" "$bundle/rkvm Keymap.app"
+"$bin" --check-keymap example/keymap-mac.json
 cp "$source_dir/README.md" LICENSE "$bundle/"
 bash -n "$bundle/setup.command"
 bash "$source_dir/test-setup.sh"

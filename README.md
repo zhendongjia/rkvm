@@ -12,6 +12,47 @@ Switching between different clients is done by a configurable keyboard shortcut.
 - Display server agnostic (in fact, it doesn't require a display server at all)
 - Low overhead
 
+## Per-client keymaps
+
+Open the [offline table editor](packaging/keymap.html) locally, or launch
+**rkvm Keymap.app** from the Mac bundle. Add a rule, choose its source and
+target, then save. The offline page exports a file. Place `keymap.json`
+beside the client's TOML configuration. Keep the same directory permissions
+as the configuration, especially for a system service. The editor never
+needs the server password. Without a keymap the client keeps its usual keys.
+
+```json
+{
+  "tap-ms": 220,
+  "rules": [
+    { "from": "caps-lock", "to": "left-ctrl" },
+    { "from": "f8", "to": "left-ctrl+c" },
+    { "from": "right-shift", "trigger": "tap", "to": "esc", "enabled": false }
+  ]
+}
+```
+
+- Each source has at most one enabled rule. Use [rkvm key names](switch-keys.md)
+  in lowercase. A target can be a key, mouse button, or modifiers followed by
+  a final key joined with `+`. Rules apply once, so swaps work. Output support
+  depends on the client platform and output mode. Server switching keys are
+  processed before the client sees the input.
+- The default trigger `map` holds the target for the duration of the source
+  press and releases in reverse order. Use `none` to suppress a source.
+- The `tap` trigger immediately forwards the original left/right Shift, Ctrl,
+  Alt or Meta. A solitary release within `tap-ms` (80–800 ms, default 220)
+  adds a target stroke. Other keys, button presses and scrolling cancel it.
+  Set `enabled` to false to keep an inactive rule.
+- On macOS, `next-input` cycles enabled keyboard input sources directly.
+  See the [left Shift example](example/keymap-mac.json). With ABC and Pinyin
+  enabled, tapping left Shift alternates between them.
+
+Check a file with `rkvm-client --check-keymap keymap.json` before copying it.
+Windows and macOS reload about once a second when all keys are up. Invalid
+changes keep the last working table. A missing file restores ordinary input.
+On Linux restart the client after changes so virtual device capabilities can
+be rebuilt. No server update or wire protocol change is required.
+
 ## Requirements
 - Apple silicon Mac: see the [ARM64 client setup](packaging/macos/README.md)
   for the desktop agent and optional experimental login-window mode. It

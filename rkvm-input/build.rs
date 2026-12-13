@@ -23,7 +23,11 @@ fn main() {
         "windows" => return,
         "macos" => {
             println!("cargo:rerun-if-changed=glue/macos.c");
-            Build::new().file("glue/macos.c").compile("rkvm_quartz");
+            println!("cargo:rerun-if-changed=glue/input_source.c");
+            Build::new()
+                .files(["glue/macos.c", "glue/input_source.c"])
+                .compile("rkvm_quartz");
+            println!("cargo:rustc-link-lib=framework=Carbon");
             println!("cargo:rustc-link-lib=framework=CoreGraphics");
             println!("cargo:rustc-link-lib=framework=CoreFoundation");
             println!("cargo:rustc-link-lib=framework=IOKit");

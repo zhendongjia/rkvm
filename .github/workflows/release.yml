@@ -42,6 +42,10 @@ jobs:
       with:
         name: rkvm-client-windows
         path: target/release/rkvm-client.exe
+    - uses: actions/upload-artifact@v4
+      with:
+        name: rkvm-keymap-editor
+        path: packaging/keymap.html
 
   ubuntu:
     runs-on: ubuntu-latest

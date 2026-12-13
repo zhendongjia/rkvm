@@ -9,7 +9,16 @@ mod desktop;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use desktop::{Writer, WriterBuilder};
 #[cfg(target_os = "macos")]
-pub use macos::post_event_access;
+pub use macos::{next_input_source, post_event_access};
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn supports_key(key: crate::key::Key) -> bool {
+    #[cfg(target_os = "macos")]
+    use macos::native_key;
+    #[cfg(target_os = "windows")]
+    use windows::native_key;
+    native_key(key).is_some()
+}
 
 #[cfg(target_os = "linux")]
 mod linux {

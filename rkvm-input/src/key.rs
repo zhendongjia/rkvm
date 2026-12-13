@@ -1,8 +1,10 @@
 mod button;
 mod keyboard;
+mod name;
 
 pub use button::Button;
 pub use keyboard::Keyboard;
+pub use name::KeyName;
 
 #[cfg(target_os = "linux")]
 use crate::convert::Convert;

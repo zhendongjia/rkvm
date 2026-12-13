@@ -1,0 +1,6 @@
+{
+  "tap-ms": 220,
+  "rules": [
+    { "from": "left-shift", "trigger": "tap", "to": "next-input" }
+  ]
+}

@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>rkvm · 按键映射</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f6f8;--paper:#fff;--ink:#171e2c;--dim:#586577;--line:#dce1e7;--accent:#007660;--wash:#e4f5ef;--error:#b13030}
+@media(prefers-color-scheme:dark){:root{--bg:#171a1f;--paper:#22262d;--ink:#ebeff5;--line:#3a424d;--dim:#abb7c7;--wash:#153c36;--accent:#5bdbbc;--error:#ff9797}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+main,footer>div{width:min(1080px,93%);margin:auto}
+main{padding:32px 0 125px}
+header,.toolbar,footer>div,.actions,.row,.left{display:flex;align-items:center;gap:10px}
+header,.toolbar,footer>div{justify-content:space-between}
+.left{gap:15px}
+h1{margin:0;font-size:24px;letter-spacing:.02em}
+p{margin:3px 0;color:var(--dim)}
+.logo{background:#007660;padding:10px;border-radius:14px;box-shadow:0 4px 9px #0076601a}
+button,select,input{font:inherit;color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:8px;height:36px;padding:0 10px;min-width:0}
+button,select,input[type=checkbox]{cursor:pointer}
+button{font-weight:500;white-space:nowrap}
+button:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+button:disabled{opacity:.46;cursor:default}
+button.primary{background:#007660;color:white;border-color:#007660;padding:0 19px}
+button.primary:hover:not(:disabled){background:#005e4c;color:white}
+button.preset{background:var(--wash);border-color:transparent;color:var(--accent)}
+button.del{background:transparent;border-color:transparent;color:var(--dim);padding:5px;display:grid;place-items:center}
+button.del:hover:not(:disabled){color:var(--error);border-color:var(--line)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.toolbar{margin:30px 0 11px;flex-wrap:wrap}
+#counter{font-size:13px;color:var(--dim)}
+#ms{width:77px;text-align:center;height:32px;margin:0 5px}
+.list{background:var(--paper);border:1px solid var(--line);border-radius:13px;box-shadow:0 2px 5px #17243406;overflow:auto}
+.grid{display:grid;grid-template-columns:48px minmax(122px,1fr) 111px 23px minmax(235px,1.55fr) 36px;gap:11px;align-items:center;padding:16px;min-width:695px}
+.grid+.grid{border-top:1px solid var(--line)}
+.heading{font-size:12px;font-weight:600;color:var(--dim);padding-block:10px}
+.grid :first-child{text-align:center}
+select{width:100%;padding-left:6px}
+.row{gap:7px;min-width:0}
+.row input{width:100%;font-family:ui-monospace,monospace;font-size:13px}
+.row select:has(+input:not([hidden])){flex:0 0 100px}
+.arrow{font-size:18px;color:var(--dim)}
+input[type=checkbox]{appearance:none;display:block;padding:3px;margin:auto;width:35px;height:21px;border:none;border-radius:14px;background:#8b95a4}
+input[type=checkbox]:before{content:"";width:15px;height:15px;display:block;background:white;border-radius:100%}
+input[type=checkbox]:checked{background:#00816a}
+input[type=checkbox]:checked:before{margin-left:14px}
+.grid.off select,.grid.off .arrow,.grid.off input[type=text]{opacity:.55}
+.grid.invalid{box-shadow:inset 3px 0 var(--error)}
+#empty{padding:46px 14px;text-align:center;border-top:1px solid var(--line)}
+#empty b{font-size:16px}
+#empty p{margin:6px 0 18px}
+.help{padding:15px 0;color:var(--dim);font-size:13px}
+.help strong{color:var(--ink);font-weight:500}
+footer{position:fixed;bottom:0;width:100%;background:var(--paper);border-top:1px solid var(--line)}
+footer>div{min-height:73px;padding:12px 0}
+#status{font-size:13px;color:var(--dim);overflow-wrap:anywhere}
+#status.error{color:var(--error)}
+@media(max-width:740px){header,footer>div{align-items:flex-start;flex-direction:column}.actions{flex-wrap:wrap}main{padding-bottom:180px}}
+</style>
+<main>
+<header>
+  <div class="left">
+    <svg class="logo" width="54" height="54" viewBox="0 0 34 34" fill="none" stroke="white" aria-hidden="true"><rect x="1.5" y="6" width="31" height="22" rx="4" stroke-width="2"/><path d="M7 12h20M7 17h20" stroke-width="2.5" stroke-dasharray="2.7 3"/><path d="M11 22h12" stroke-width="2.5" stroke-linecap="round"/></svg>
+    <div><h1>按键映射</h1><p id="sub">rkvm · 为每台电脑单独设置按键</p></div>
+  </div>
+  <div class="actions"><button id="open">打开映射表</button><input type="file" accept=".json" id="file" hidden>
+  <button class="primary" id="add">＋ 添加规则</button></div>
+</header>
+<div class="toolbar">
+  <div class="actions"><b>映射规则</b><span id="counter"></span></div>
+  <label>单击时限 <input type="number" min="80" max="800" value="220" id="ms" step="1"> 毫秒</label>
+</div>
+<div class="list">
+  <div class="grid heading"><span>启用</span><span>原按键</span><span>触发方式</span><span></span><span>映射到</span><span></span></div>
+  <div id="empty"><b>所有按键保持原样</b><p>添加第一条规则，或从下面的示例开始。</p>
+    <button class="preset" id="sample">左 Shift 单击切换输入法 · Mac</button>
+    <button id="example">Caps Lock 改为左 Ctrl</button>
+  </div>
+  <div id="rows"></div>
+</div>
+<div class="help">
+  <p><strong>单击</strong>　仅在修饰键单独短按并松开时触发。长按、配合其他键、鼠标按键或滚轮时保留原功能。</p>
+  <p><strong>改键</strong>　按住原键时保持目标键按下。组合键写法如 <code>left-meta+c</code>，Mac 上 Meta 是 ⌘，Alt 是 ⌥。</p>
+  <p id="help">把导出的 keymap.json 放在客户端配置文件旁。新版 Mac 和 Windows 自动读取，Linux 需要重启客户端。</p>
+</div>
+</main>
+<footer><div>
+  <span id="status" role="status" aria-live="polite"></span>
+  <div class="actions"><button id="reset">撤销更改</button><button id="save" class="primary">导出 keymap.json</button></div>
+</div></footer>
+<template id="row">
+  <div class="grid">
+    <input type="checkbox" role="switch" aria-label="启用规则">
+    <select aria-label="原按键"></select>
+    <select aria-label="触发方式"><option value="map">改键</option><option value="tap">单击</option></select>
+    <span class="arrow">→</span>
+    <div class="row"><select aria-label="映射到"></select><input type="text" spellcheck="false" autocomplete="off" aria-label="目标组合键" placeholder="left-ctrl+c"></div>
+    <button class="del" aria-label="删除规则" title="删除规则"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg></button>
+  </div>
+</template>
+<script>
+"use strict";
+const $ = id=>document.getElementById(id);
+const bridge = window.webkit?.messageHandlers?.rkvmKeymap;
+const modifiers = "left-shift right-shift left-ctrl right-ctrl left-alt right-alt left-meta right-meta".split(" ");
+const groups = {
+  "修饰键":modifiers,
+  "常用键":"caps-lock esc tab enter space backspace delete insert home end page-up page-down up down left right fn".split(" "),
+  "功能键":Array.from({length:24},(_,n)=>"f"+(n+1)),
+  "字母与数字":Array.from("abcdefghijklmnopqrstuvwxyz0123456789"),
+  "标点符号":"minus equal grave left-brace right-brace backslash semicolon apostrophe comma dot slash 102nd".split(" "),
+  "媒体键":"mute volume-up volume-down play-pause next-song previous-song power".split(" "),
+  "鼠标":"b-left b-right middle side extra b-back b-forward".split(" "),
+  "小键盘":"num-lock kp0 kp1 kp2 kp3 kp4 kp5 kp6 kp7 kp8 kp9 kp-plus kp-minus kp-asterisk kp-slash kp-equal kp-enter kp-dott".split(" ")
+};
+const labels={"left-shift":"左 Shift","right-shift":"右 Shift","left-ctrl":"左 Ctrl","right-ctrl":"右 Ctrl","left-alt":"左 Alt / ⌥","right-alt":"右 Alt / ⌥","left-meta":"左 Win / ⌘","right-meta":"右 Win / ⌘","space":"空格","b-left":"鼠标左键","b-right":"鼠标右键","middle":"鼠标中键","side":"鼠标侧键 1","extra":"鼠标侧键 2","next-input":"切换输入法 · Mac","none":"禁用原键","combo":"组合键…","kp-dott":"小键盘 ."};
+const label = k=>labels[k]||k.replace(/(^|-)(.)/g,(_,sep,c)=>(sep?" ":"")+c.toUpperCase());
+const keys=Object.values(groups).flat();
+const blank=()=>({"tap-ms":220,rules:[]});
+let model=blank(),original=JSON.stringify(model),saving=false,blocked=false;
+const dirty=()=>JSON.stringify(model)!==original;
+function status(message,error=false){
+  $("status").textContent=message;
+  $("status").classList.toggle("error",error);
+}
+function options(select,value,targets=false){
+  const sets=targets?{"操作":["next-input","combo","none"],...groups}:groups;
+  for(const [groupName,names] of Object.entries(sets)){
+    const group=document.createElement("optgroup");
+    group.label=groupName;
+    for(const key of names){
+      if(bridge&&targets&&["f21","f22","f23","f24","play-pause","next-song","previous-song","power"].includes(key))continue;
+      group.append(new Option(label(key),key));
+    }
+    select.append(group);
+  }
+  if(!Array.from(select.options).some(o=>o.value===value))select.add(new Option(value,value));
+  select.value=value;
+}
+function check(){
+  let error="",seen=new Set(),enabled=0;
+  if(!Number.isInteger(model["tap-ms"])||model["tap-ms"]<80||model["tap-ms"]>800)error="单击时限请填 80 到 800 之间的整数。";
+  model.rules.forEach((r,i)=>{
+    let problem="";
+    if(r.enabled){
+      enabled++;
+      if(seen.has(r.from))problem="同一个原按键只能启用一条规则。";
+      else if(r.trigger==="tap"&&!modifiers.includes(r.from))problem="单击只适用于 Shift、Ctrl、Alt 或 Meta。";
+      else if(r.trigger==="tap"&&r.to==="none")problem="请为单击选择目标动作。";
+      else if(r.to!=="next-input"&&r.to!=="none"){
+        const parts=r.to.split("+");
+        if(parts.some((p,j)=>!p||!/^[-a-z0-9]+$/.test(p)||(j<parts.length-1&&!modifiers.includes(p)))||new Set(parts).size!==parts.length)
+          problem="请输入修饰键和目标键，例如 left-ctrl+c。";
+      }
+      seen.add(r.from);
+    }
+    if(problem&&!error)error="第 "+(i+1)+" 条 · "+problem;
+    $("rows").children[i].classList.toggle("invalid",!!problem);
+  });
+  $("counter").textContent=enabled+" / "+model.rules.length+" 已启用";
+  $("save").disabled=blocked||saving||!!error||!!bridge&&!dirty();
+  $("reset").disabled=!dirty()||saving;
+  status(error||(dirty()?"有未保存的更改":bridge?"当前用户 · keymap.json":"仅在本机编辑文件"),!!error);
+  return !error;
+}
+function draw(){
+  $("ms").value=model["tap-ms"];
+  $("rows").replaceChildren();
+  $("empty").hidden=!!model.rules.length;
+  model.rules.forEach((r,i)=>{
+    const el=$("row").content.firstElementChild.cloneNode(true);
+    const [active,from,trigger,,target,remove]=el.children;
+    const [to,chord]=target.children;
+    active.checked=r.enabled;
+    el.classList.toggle("off",!r.enabled);
+    options(from,r.from);
+    trigger.value=r.trigger;
+    trigger.options[1].disabled=!modifiers.includes(r.from);
+    const combo=r.to.includes("+")||!r.to;
+    options(to,combo?"combo":r.to,true);
+    chord.hidden=!combo;
+    chord.value=combo?r.to:"";
+    active.onchange=()=>{r.enabled=active.checked;el.classList.toggle("off",!r.enabled);check()};
+    from.onchange=()=>{
+      r.from=from.value;
+      trigger.options[1].disabled=!modifiers.includes(r.from);
+      if(trigger.options[1].disabled)r.trigger=trigger.value="map";
+      check();
+    };
+    trigger.onchange=()=>{r.trigger=trigger.value;check()};
+    to.onchange=()=>{
+      chord.hidden=to.value!=="combo";
+      r.to=chord.hidden?to.value:chord.value;
+      if(!chord.hidden)chord.focus();
+      check();
+    };
+    chord.oninput=()=>{r.to=chord.value.toLowerCase().replace(/\s/g,"");check()};
+    remove.onclick=()=>{model.rules.splice(i,1);draw()};
+    $("rows").append(el);
+  });
+  check();
+}
+function add(from,trigger,to){
+  model.rules.push({from,trigger,to,enabled:true});
+  draw();
+  $("rows").lastElementChild.querySelector("select").focus();
+}
+$("add").onclick=()=>{
+  const from=["caps-lock","left-shift","f6",...keys].find(k=>!model.rules.some(r=>r.enabled&&r.from===k))||"caps-lock";
+  add(from,"map",from);
+};
+$("sample").onclick=()=>add("left-shift","tap","next-input");
+$("example").onclick=()=>add("caps-lock","map","left-ctrl");
+$("ms").oninput=()=>{model["tap-ms"]=$("ms").valueAsNumber;check()};
+$("reset").onclick=()=>{model=JSON.parse(original);draw()};
+function loadTable(text){
+  const file=JSON.parse(text);
+  if(!Array.isArray(file.rules)||Object.keys(file).some(k=>!["tap-ms","rules"].includes(k)))throw Error("请选择 rkvm 映射表文件 keymap.json。");
+  const rules=file.rules.map(r=>{
+    if(!r||typeof r.from!=="string"||typeof r.to!=="string"||
+       (r.enabled!==undefined&&typeof r.enabled!=="boolean")||
+       (r.trigger!==undefined&&!["tap","map"].includes(r.trigger))||
+       Object.keys(r).some(k=>!["from","to","trigger","enabled"].includes(k)))throw Error("映射表格式有误。");
+    return {from:r.from,trigger:r.trigger||"map",to:r.to,enabled:r.enabled!==false};
+  });
+  model={"tap-ms":file["tap-ms"]??220,rules};
+  original=JSON.stringify(model);
+  draw();
+}
+$("open").onclick=()=>{if(!dirty()||confirm("放弃未保存的修改并打开另一份映射表？"))$("file").click()};
+$("file").onchange=async e=>{
+  const file=e.target.files[0];
+  e.target.value="";
+  if(!file)return;
+  try{loadTable(await file.text())}catch(err){status("无法读取映射表，请检查 JSON 格式。",true)}
+};
+function saved(error){
+  saving=false;
+  document.querySelector("main").inert=false;
+  check();
+  if(error){status(error,true);return}
+  original=JSON.stringify(model);
+  check();
+  status(bridge?"已保存 · 松开所有按键后，客户端约 1 秒内自动应用。":"已导出 · 请将文件放在客户端配置旁。");
+}
+$("save").onclick=()=>{
+  if(!check()||saving||blocked)return;
+  const text=JSON.stringify(model,null,2)+"\n";
+  if(bridge){
+    saving=true;
+    document.querySelector("main").inert=true;
+    check();
+    bridge.postMessage(text);
+  }else{
+    const link=document.createElement("a");
+    link.href=URL.createObjectURL(new Blob([text],{type:"application/json"}));
+    link.download="keymap.json";link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),5000);
+    saved();
+  }
+};
+if(bridge){
+  $("sub").textContent="rkvm · 仅作用于这台 Mac";
+  $("save").textContent="保存并应用";
+  $("open").hidden=true;
+  $("help").textContent="保存后客户端自动读取。输入法操作按系统中启用的键盘输入法依次切换。";
+  window.initialize=(text,error)=>{
+    try{if(error)throw Error(error);loadTable(text)}
+    catch(e){blocked=true;document.querySelector("main").inert=true;$("save").disabled=true;status("读取失败。为保护原文件已停止写入，请检查 keymap.json。",true)}
+  };
+  $("save").disabled=true;
+}else draw();
+</script>
+</html>
