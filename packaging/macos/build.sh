@@ -22,8 +22,11 @@ cp "$service/agent.plist" "$service/login-window.plist"
 plutil -replace Label -string com.github.zhendongjia.rkvm.login "$service/login-window.plist"
 plutil -replace LimitLoadToSessionType -string LoginWindow "$service/login-window.plist"
 plutil -lint "$app/Contents/Info.plist" "$service/agent.plist" "$service/login-window.plist"
-codesign --force --sign - "$app"
-codesign --verify --strict "$app"
+clang -Wall -Werror "$source_dir/test-input.c" -o "$stage/test-input" \
+    -framework CoreGraphics -framework CoreFoundation -framework IOKit
+"$stage/test-input"
+bash "$source_dir/test-signing.sh" "$app"
+bash "$source_dir/sign-app.sh" "$app" --allow-adhoc
 # Keep the login-window executable at a fixed, administrator-owned path.
 pkgbuild --analyze --root "$root" "$stage/components.plist"
 plutil -replace 0.BundleIsRelocatable -bool NO "$stage/components.plist"
@@ -38,6 +41,7 @@ if grep -Eq 'LaunchAgents/|client\.toml|\.pem$' "$stage/files"; then
     exit 1
 fi
 install -m 755 "$source_dir/setup.command" "$bundle/setup.command"
+install -m 755 "$source_dir/sign-app.sh" "$bundle/sign-app.sh"
 cp "$source_dir/README.md" LICENSE "$bundle/"
 bash -n "$bundle/setup.command"
 bash "$source_dir/test-setup.sh"

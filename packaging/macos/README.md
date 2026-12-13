@@ -2,7 +2,7 @@
 
 This is an experimental ARM64 client. The Linux server owns the physical
 keyboard and mouse. The Mac receives input via Apple's Core Graphics API.
-The app is ad-hoc signed, the installer is unsigned, and neither has been
+The public build is ad-hoc signed, the installer is unsigned, and neither has been
 notarized. Use only a build you trust. If macOS or your organization blocks
 the package, follow your Mac administrator's approved installation process.
 
@@ -33,6 +33,11 @@ the package, follow your Mac administrator's approved installation process.
 
 ## What to check on the Mac
 
+While the Mac is running, new keyboard presses, mouse movements, clicks
+and scrolling report local user activity to macOS so a sleeping display can
+wake. Heartbeats, synthetic repeats and key releases do not keep it awake.
+This does not wake a fully sleeping computer or unlock the session.
+
 Keep a local keyboard available for the first test. Check typing, Command
 shortcuts (Meta/Windows key), Option (Alt), repeat, movement, drag and scroll
 in an unlocked session first. Try switching away with a held key. Absolute
@@ -50,6 +55,36 @@ separate scenarios. Test each on your installed macOS version.
 **FileVault** can require disk unlock before macOS starts the agent. Neither
 agent runs at the preboot screen. Keep FileVault enabled if in use. This
 client does not automate account login or store a Mac login password.
+
+## Keep the same signing identity across local updates
+
+Ad-hoc signatures change with the executable. To keep the same app identity,
+use one dedicated code signing identity in your Mac keychain. You can create
+a self-signed Code Signing certificate in Keychain Access for local use.
+Keep its private key on that Mac. This does not notarize the app.
+
+Use the 40-character certificate fingerprint from
+`security find-identity -p codesigning`. Set `RKVM_MACOS_SIGN_IDENTITY` or
+save the fingerprint alone in
+`~/Library/Application Support/rkvm/signing-identity`. The build script uses
+that identity before it creates the package. If configured signing fails,
+the build stops. Without a configured identity it uses ad-hoc signing.
+
+For a user-installed app, verify the downloaded package first, expand it
+with `pkgutil --expand-full`, then run the following on the **staged** app
+before replacing the old one. Use the same identity and install path for
+future updates.
+
+```sh
+bash sign-app.sh "$stage/Payload/Library/Application Support/rkvm/rkvm.app"
+```
+
+The helper requires a local identity by default. The first change from an
+ad-hoc build may require new Accessibility approval. Before switching, keep
+local input available and compare the designated requirements of successive
+signed builds with `codesign -d -r- /path/to/rkvm.app`. macOS retains control
+of permissions. Installing an unmodified public package later replaces the
+locally signed app with an ad-hoc build.
 
 ## Service and removal
 

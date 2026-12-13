@@ -26,6 +26,7 @@ fn main() {
             Build::new().file("glue/macos.c").compile("rkvm_quartz");
             println!("cargo:rustc-link-lib=framework=CoreGraphics");
             println!("cargo:rustc-link-lib=framework=CoreFoundation");
+            println!("cargo:rustc-link-lib=framework=IOKit");
             return;
         }
         "linux" => {}
